@@ -125,6 +125,132 @@ sub _validate ( $self, $dbh, $full = 0 ) {
   return {database_id => $identity, schema_version => $version};
 }
 
+sub in_transaction ( $self ) {
+  return defined $self->{transaction_state} ? 1 : 0;
+}
+
+sub transaction ( $self, $work ) {
+  if ( $self->in_transaction ) {
+    return $self->savepoint( $work );
+  }
+  return $self->{errors}->guard(
+    'transaction',
+    sub {
+      unless ( $self->{dbh} ) {
+        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+      }
+      return $self->_transaction( $self->{dbh}, $work );
+    } );
+}
+
+# Initialization already has an error boundary and may use a staged handle.
+# Keep one owner for commit, rollback and the original failure.
+sub _transaction ( $self, $dbh, $work ) {
+  local $self->{transaction_state} = {dbh => $dbh, sequence => 0};
+  my $state = $self->{transaction_state};
+  my $result;
+  my $completed = eval {
+    $dbh->begin_work;
+
+    # DBD::SQLite defers BEGIN until the first statement. Materialize it
+    # before a first nested SAVEPOINT can become the outer transaction.
+    $dbh->selectrow_array( 'SELECT 1' );
+    $result = $work->();
+    if ( exists $state->{failure} ) { die $state->{failure}; }
+    $self->_validate_result( $result );
+    if ( $dbh->sqlite_get_autocommit ) {
+      die "SQLite transaction ended unexpectedly\n";
+    }
+    if ( $result->{ok} ) {
+      unless ( $dbh->commit ) { die "Commit returned false\n"; }
+    }
+    1;
+  };
+  my $failure = $@;
+  if ( $completed && $result->{ok} ) { return $result; }
+
+  # A deliberate rejection rolls back too, but is returned to the caller.
+  $failure = $state->{failure} // $failure;
+
+  # A failed deferred constraint can reset DBI AutoCommit while SQLite
+  # still has pending writes. In that case DBI rollback would be a no-op.
+  if ( !$dbh->{AutoCommit} || !$dbh->sqlite_get_autocommit ) {
+    my $rolled_back = eval {
+      if     ( $dbh->{AutoCommit} ) { $dbh->do( "ROLLBACK" ); }
+      elsif  ( !$dbh->rollback )    { die "Rollback returned false\n"; }
+      unless ( $dbh->sqlite_get_autocommit ) {
+        die "SQLite rollback incomplete\n";
+      }
+      1;
+    };
+    unless ( $rolled_back ) {
+      my $secondary = "$@";
+      delete $self->{dbh};
+      eval { $dbh->disconnect };
+      my $cause =
+            $completed             ? 'record rejected'
+          : ref $failure eq 'HASH' ? $failure->{message}
+          :                          "$failure";
+      eval {
+        $self->{errors}->report(
+                                 condition => 'rollback_failed',
+                                 operation => 'rollback',
+                                 message   => $secondary,
+                                 cause     => $cause );
+      };
+      if ( $completed ) { die $secondary; }
+    }
+  }
+  unless ( $completed ) { die $failure; }
+  return $result;
+}
+
+sub _validate_result ( $self, $result ) {
+  unless (    ref $result eq 'HASH'
+           && defined $result->{ok}
+           && !ref $result->{ok}
+           && $result->{ok} =~ /\A[01]\z/ )
+  {
+    die "Expected transaction result with ok set to 0 or 1\n";
+  }
+}
+
+sub savepoint ( $self, $work ) {
+  my $state = $self->{transaction_state};
+  unless ( $state ) {
+    return $self->{errors}->guard(
+      'savepoint',
+      sub {
+        die $self->{errors}->failure( 'transaction_required',
+                                 "Savepoint requires an active transaction\n" );
+      } );
+  }
+  if ( exists $state->{failure} ) { die $state->{failure}; }
+  my $dbh  = $state->{dbh};
+  my $name = 'hbc_' . ++$state->{sequence};
+  my $result;
+  my $completed = eval {
+    $dbh->do( "SAVEPOINT $name" );
+    $result = $work->();
+    if ( exists $state->{failure} ) { die $state->{failure}; }
+    $self->_validate_result( $result );
+    unless ( $result->{ok} ) {
+      $dbh->do( "ROLLBACK TO $name" );
+    }
+
+    # ROLLBACK TO leaves this savepoint on the SQLite stack.
+    $dbh->do( "RELEASE $name" );
+    1;
+  };
+  unless ( $completed ) {
+
+    # Even if application code catches this exception, the batch cannot commit.
+    $state->{failure} //= $@;
+    die $state->{failure};
+  }
+  return $result;
+}
+
 sub initialize ( $self, %options ) {
   return $self->{errors}->guard(
     defined $options{restore} ? 'restore' : 'initialize',
@@ -229,47 +355,25 @@ sub initialize ( $self, %options ) {
         }
 
         # One transaction protects the entire upgrade, including its history.
-        $dbh->begin_work;
-        eval {
-          for my $index ( $version .. $#plan ) {
-            my $migration = $plan[$index];
-            {
-              local $dbh->{sqlite_allow_multiple_statements} = 1;
-              $dbh->do( $migration->{sql} );
-            }
-            $dbh->do(
+        $self->_transaction(
+          $dbh,
+          sub {
+            for my $index ( $version .. $#plan ) {
+              my $migration = $plan[$index];
+              {
+                local $dbh->{sqlite_allow_multiple_statements} = 1;
+                $dbh->do( $migration->{sql} );
+              }
+              $dbh->do(
                      'INSERT INTO schema_migrations VALUES (?,?,?,unixepoch())',
                      undef,
                      $index + 1,
                      $migration->{name},
                      $migration->{checksum} );
-          }
-          $self->_validate( $dbh, 1 );
-          $dbh->commit;
-          1;
             }
-            or do {
-          my $failure = $@;
-          unless ( $dbh->{AutoCommit} ) {
-            my $rolled_back = eval {
-              unless ( $dbh->rollback ) { die "Rollback returned false"; }
-              1;
-            };
-            unless ( $rolled_back ) {
-              my $secondary = "$@";
-              my $cause =
-                  ref $failure eq 'HASH' ? $failure->{message} : "$failure";
-              eval {
-                $self->{errors}->report(
-                                         condition => 'rollback_failed',
-                                         operation => 'rollback',
-                                         message   => $secondary,
-                                         cause     => $cause );
-              };
-            }
-          }
-          die $failure;
-            };
+            $self->_validate( $dbh, 1 );
+            return {ok => 1};
+          } );
       }
       if ( $fresh ) {
         $dbh->disconnect;
@@ -298,6 +402,10 @@ sub verify ( $self ) {
 }
 
 sub backup ( $self ) {
+  if ( $self->in_transaction ) {
+    die $self->{errors}->failure( 'transaction_active',
+                                  "Cannot backup during a transaction\n" );
+  }
   return $self->{errors}->guard( "backup", sub { $self->_backup_snapshot } );
 }
 
@@ -577,6 +685,10 @@ sub _backup_snapshot ( $self ) {
 }
 
 sub close ( $self ) {
+  if ( $self->in_transaction ) {
+    die $self->{errors}->failure( 'transaction_active',
+                                  "Cannot close during a transaction\n" );
+  }
   return $self->{errors}->guard(
     'close',
     sub {

@@ -26,6 +26,8 @@ my %codes = (
               database_io           => 1017,
               backup_space_low      => 1018,
               backup_probe_failed   => 1019,
+              transaction_required  => 1020,
+              transaction_active    => 1021,
               profile_invalid       => 7001,
               options_invalid       => 7002 );
 my %critical = map { $_ => 1 }

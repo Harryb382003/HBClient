@@ -48,3 +48,13 @@ Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the 
 Constructor options default to `early_rotation => 1` and `minimum_retained => 2`. Set the former to 0 to require space for the replacement before retiring anything. The minimum may be increased. It applies only to early retirement, which is unavailable at or below that count.
 
 Only an actual backup attempt below the execution threshold can trigger early retirement. HBClient verifies the managed snapshots and checks that the oldest alone could cover the shortfall without dipping into the reserve. After retiring it, HBClient logs a warning and measures free space again. If space is still low or the replacement fails, the old snapshot is already gone. No second retirement occurs. Capacity forecasts, startup checks and warning-only conditions never cause early retirement.
+
+## Transactions and savepoints
+
+Call `$db->transaction(sub { ... })` with a zero-argument callback. Use DB methods within the callback. Keep network traffic, payload changes and expensive parsing outside the transaction. The callback must return a hash reference with an explicit scalar `ok` value of 1 or 0. Additional fields are returned unchanged.
+
+- `ok => 1` accepts the work. Only the outermost transaction commits it.
+- `ok => 0` deliberately rejects the current scope and rolls back its changes. The caller owns any record-level reporting and decides whether to proceed.
+- A nested transaction uses a savepoint. Explicit `$db->savepoint(sub { ... })` requires an active transaction. Check scope with `$db->in_transaction`.
+- Exceptions and invalid results abort the entire transaction. Catching a savepoint exception inside a callback cannot turn it into a successful commit. A failed outer rollback closes the connection and requires explicit reinitialization.
+- Backup and close are prohibited during transactions. Migrations share the outer transaction implementation and remain all-or-nothing.
