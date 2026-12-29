@@ -1,9 +1,9 @@
 package HBClient::Errors;
 use v5.40;
 use common::sense;
-use feature               qw(signatures);
-use HBClient::Diagnostics qw();
-use File::Spec;
+use feature       qw(signatures);
+use HBClient::Log qw();
+use POSIX         ();
 
 # A known condition may need only an audit entry. Unclassified exceptions
 # and broken handlers always go to developer diagnostics.
@@ -31,18 +31,10 @@ my %critical = map { $_ => 1 }
     qw(integrity_failed foreign_key_failed rollback_failed identity_mismatch);
 
 sub new ( $class, %options ) {
-  my $limit = $options{max_bytes} // 10485760;
-  unless ( $limit =~ /\A[1-9][0-9]*\z/ ) { die "Invalid log size\n"; }
-  my $root = $options{root};
-  if   ( defined $root && -d $root ) { $root = File::Spec->rel2abs( $root ) }
-  else                               { $root = undef }
   return
       bless {
-             root     => $root,
-             limit    => $limit,
-             handlers => $options{handlers} // {},
-             seen     => {},
-             order    => []
+             log      => HBClient::Log->new( %options ),
+             handlers => $options{handlers} // {}
       }, $class;
 }
 
@@ -57,6 +49,49 @@ sub failure ( $self, $condition, $message ) {
           line      => $line};
 }
 
+sub diagnose ( $self, $event ) {
+  my @stack;
+  for my $frame ( 1 .. 24 ) {
+    my ( $package, $file, $line, $sub ) = caller( $frame );
+    last unless defined $package;
+    next if $package =~ /^HBClient::(?:Errors|Log)$/;
+    push @stack, HBClient::Log::clean( "$sub called at $file line $line" );
+  }
+  my $report = {
+    %$event,
+    format      => 'hbc.diagnostic.v1',
+    recorded_at =>
+        POSIX::strftime( '%Y-%m-%dT%H:%M:%SZ', gmtime $event->{timestamp} ),
+    todo => $event->{handler_error}
+    ? 'Repair specific handler'
+    : 'Investigate missing handler or fix origin',
+    environment => {
+      pid    => $$,
+      perl   => "$^V",
+      os     => "$^O",
+      sqlite => $DBD::SQLite::sqlite_version,
+
+    },
+    stack => \@stack,};
+
+  # A missing or broken optional provider must never lose a diagnosis.
+  my $extra = eval {
+    require HBClient::DEV::Diagnostics;
+    HBClient::DEV::Diagnostics::environment();
+  };
+  if ( ref $extra eq 'HASH' ) {
+    for my $field ( qw(commit working_tree) ) {
+      if ( defined $extra->{$field} ) {
+        $report->{environment}{$field} =
+            HBClient::Log::clean( $extra->{$field} );
+      }
+    }
+  } elsif ( $@ !~ /Can't locate HBClient\/DEV\/Diagnostics[.]pm in/ ) {
+    $report->{environment}{dev_enrichment} = 'unavailable';
+  }
+  return $report;
+}
+
 sub report ( $self, %args ) {
   local ( $@, $!, $? );
   if ( $self->{busy} ) { die "Recursive error handler invocation\n"; }
@@ -66,8 +101,7 @@ sub report ( $self, %args ) {
   unless ( $condition =~ /\A[a-z][a-z0-9_]{0,63}\z/ ) {
     $condition = 'unexpected';
   }
-  my $message =
-      HBClient::Diagnostics::clean( $args{message} // 'Unknown failure' );
+  my $message  = HBClient::Log::clean( $args{message} // 'Unknown failure' );
   my $severity = $args{severity}
       // ( $critical{$condition} ? 'CRITICAL' : 'ERROR' );
   unless ( $severity =~ /\A(?:NOTICE|WARNING|ERROR|CRITICAL)\z/ ) {
@@ -80,21 +114,21 @@ sub report ( $self, %args ) {
     $scope = 'SERVICE';
   }
   my $known = exists $codes{$condition} || exists $self->{handlers}{$condition};
-  my $id    = HBClient::Diagnostics::event_id();
+  my $id    = HBClient::Log::event_id();
   my $event = {
-             format    => 'hbc.error.v1',
-             event_id  => $id,
-             timestamp => time,
-             condition => $condition,
-             code      => $codes{$condition} // 9000,
-             severity  => $severity,
-             scope     => $scope,
-             message   => $message,
-             source => HBClient::Diagnostics::clean( $args{source} // $source ),
-             line   => $args{line} // $line,
-             context  => HBClient::Diagnostics::context( %args ),
-             dispatch => $known ? 'specific' : 'generic',
-             handler  => $known ? $condition : 'diagnose'};
+               format    => 'hbc.error.v1',
+               event_id  => $id,
+               timestamp => time,
+               condition => $condition,
+               code      => $codes{$condition} // 9000,
+               severity  => $severity,
+               scope     => $scope,
+               message   => $message,
+               source    => HBClient::Log::clean( $args{source} // $source ),
+               line      => $args{line} // $line,
+               context   => HBClient::Log::context( %args ),
+               dispatch  => $known ? 'specific' : 'generic',
+               handler   => $known ? $condition : 'diagnose'};
   my $signature = join ' | ', $condition, $event->{context}{operation} // '',
       $event->{source}, $event->{line};
   unless ( $known ) {
@@ -105,17 +139,8 @@ sub report ( $self, %args ) {
   $event->{signature} = $signature;
   if ( $args{preview} ) { return {%$event, logged => 0, handled => 0}; }
 
-  my $root = $self->{root};
-  unless ( defined $root ) {
-    print STDERR "$id $condition: $message\n";
-    return {%$event, logged => 0, handled => 0};
-  }
-  my $file   = "$root/logs/errors.log";
-  my $logged = eval {
-    HBClient::Diagnostics::append_record( $file, $event, $self->{limit} );
-  };
-  unless ( $logged ) { print STDERR "$id primary log failed: $message\n"; }
-
+  my $logged = $self->{log}
+      ->write_record( 'logs/errors.log', $event, label => 'primary' );
   my $decision;
   if ( $known ) {
     my $handler = $self->{handlers}{$condition};
@@ -130,7 +155,7 @@ sub report ( $self, %args ) {
       1;
     };
     unless ( $success ) {
-      $event->{handler_error}  = HBClient::Diagnostics::clean( "$@" );
+      $event->{handler_error}  = HBClient::Log::clean( "$@" );
       $event->{failed_handler} = $condition;
       $event->{dispatch}       = 'generic';
       $event->{handler}        = 'diagnose';
@@ -140,48 +165,25 @@ sub report ( $self, %args ) {
   my $handled = 1;
   unless ( $decision ) {
 
-    # Bound memory and diagnostic volume. Keep each primary occurrence and
-    # periodically sample repeated faults, even for a long-running client.
-    unless ( exists $self->{seen}{$signature} ) {
-      if ( @{$self->{order}} >= 512 ) {
-        my $oldest = shift @{$self->{order}};
-        delete $self->{seen}{$oldest};
-      }
-      push @{$self->{order}}, $signature;
-      $self->{seen}{$signature} = {first_seen => time, count => 0};
-    }
-    my $summary = $self->{seen}{$signature};
-    $event->{count}      = ++$summary->{count};
-    $event->{first_seen} = $summary->{first_seen};
-    if (    !$summary->{last_report}
-         || time - $summary->{last_report} >= 3600
-         || $summary->{count} % 100 == 0 )
-    {
-      $event->{occurrences} = $summary->{count} - ( $summary->{reported} // 0 );
-      $handled = eval {
-        HBClient::Diagnostics::diagnose( $root, $event, $self->{limit} );
-      };
-      if ( $handled ) {
-        $summary->{last_report} = time;
-        $summary->{reported}    = $summary->{count};
-      } else {
-        print STDERR "$id diagnostic log failed: $message\n";
-      }
-    }
+    $handled =
+        $self->{log}->write_record(
+               'DEV/errors.log', $event,
+               label   => 'diagnostic',
+               sample  => $signature,
+               prepare => sub ( $record ) { return $self->diagnose( $record ); }
+        );
     $decision = {action => 'record_only'};
   }
   $event->{handler_status} = $handled ? 'completed' : 'failed';
   my $outcome = {
     format    => 'hbc.handler.v1',
     timestamp => time,
-    action    => HBClient::Diagnostics::clean( $decision->{action} ),
+    action    => HBClient::Log::clean( $decision->{action} ),
     map { $_ => $event->{$_} }
         qw(event_id handler dispatch handler_status failed_handler handler_error count)
   };
-  my $finished = eval {
-    HBClient::Diagnostics::append_record( $file, $outcome, $self->{limit} );
-  };
-  unless ( $finished ) { print STDERR "$id handler outcome log failed\n"; }
+  my $finished = $self->{log}
+      ->write_record( 'logs/errors.log', $outcome, label => 'handler outcome' );
   return {
           %$event,
           action  => $outcome->{action},

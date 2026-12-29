@@ -27,3 +27,9 @@ Use `report(condition => ..., operation => ..., message => ..., severity => ...,
 - DEV/errors.log records unknown errors and handler failures with stack, context and environment. Review locally with Perlbrew using `perl DEV/bin/hbc-errors PROFILE_DIRECTORY`. Append a row number for details. The viewer belongs in the development checkout only.
 - Diagnostic sampling keeps the first occurrence, every hundredth and the next occurrence after an hour. Counts in the viewer cover sampled intervals only. Up to 512 signatures are tracked per reporter. Both logs rotate to one previous file at 10 MiB by default (constructor option max_bytes).
 - Redaction is best effort. Keep logs private and review paths and messages before sharing. Never pass raw request bodies, credentials or metainfo to the reporter.
+
+## Runtime and development modules
+
+HBClient::Errors diagnoses failures and builds diagnostic records. HBClient::Log owns file output, sampling, rotation and STDERR fallback. Other callers can use `$log->write_record('logs/activity.log', $record)` directly. Supply safe structured fields and use `HBClient::Log::clean` on untrusted text before logging.
+
+Ship lib/ and share/ without the repository DEV/ directory. The profile's DEV/errors.log still works. To enable Git revision details in a checkout, add DEV/lib to Perl's module search path. Run `prove -l -I DEV/lib t` for development or `prove -l t` without that path. Only Errors::diagnose requests the optional provider.

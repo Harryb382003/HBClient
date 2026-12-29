@@ -60,10 +60,14 @@ for ( 1 .. 100 ) {
 @reports = records( "$root/DEV/errors.log" );
 is scalar @reports,           3,  'first and hundredth occurrences sampled';
 is $reports[-1]{occurrences}, 99, 'counts exclude previous sample';
-open my $report, '-|', $^X, 'DEV/bin/hbc-errors', $root or die $!;
-like scalar <$report>, qr/^\s*1\s+100 /,
-    'DEV report ranks repeated error first';
-close $report;
+SKIP: {
+  skip "Developer viewer excluded from release", 1
+      unless -f "DEV/bin/hbc-errors";
+  open my $report, '-|', $^X, 'DEV/bin/hbc-errors', $root or die $!;
+  like scalar <$report>, qr/^\s*1\s+100 /,
+      'DEV report ranks repeated error first';
+  close $report;
+}
 
 my $recursive = $errors->report( condition => 'recursive', message => 'outer' );
 like $recursive->{handler_error}, qr/Recursive error/,
