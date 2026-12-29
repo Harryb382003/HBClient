@@ -32,6 +32,11 @@ sub new ( $class, %options ) {
         die $errors->failure( 'profile_invalid',
                               "Expected an existing profile directory\n" );
       }
+      my $sql_batch_size = $options{sql_batch_size} // 100;
+      unless ( $sql_batch_size =~ /\A[1-9][0-9]*\z/ ) {
+        die $errors->failure( 'options_invalid',
+                              "SQL batch size must be a positive integer\n" );
+      }
       my $early_rotation   = $options{early_rotation}   // 1;
       my $minimum_retained = $options{minimum_retained} // 2;
       unless (    $early_rotation =~ /\A[01]\z/
@@ -54,6 +59,7 @@ sub new ( $class, %options ) {
       }
       return
           bless {
+                 sql_batch_size   => $sql_batch_size,
                  early_rotation   => $early_rotation,
                  minimum_retained => $minimum_retained,
                  retain           => $retain,
@@ -164,35 +170,73 @@ sub _difference ( $expected, $actual, $path ) {
   return undef;
 }
 
+# Validate the complete input before the first independent commit.
+sub _batch_keys ( $self, $batch, $options ) {
+  my $dbh = $self->{dbh};
+  unless ( $dbh ) {
+    die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+  }
+  if ( $self->in_transaction ) {
+    die $self->{errors}->failure( 'transaction_active',
+                              "Verified batch requires its own transaction\n" );
+  }
+  my ( $write, $read ) = @$options{qw(write read)};
+  unless (    ref $batch eq 'HASH'
+           && ref $write eq 'CODE'
+           && ref $read eq 'CODE' )
+  {
+    die $self->{errors}->failure( 'options_invalid',
+                                 "Expected ih map and write/read callbacks\n" );
+  }
+  my @pending = sort keys %$batch;
+  for my $ih ( @pending ) {
+    unless ( $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/
+             && ref $batch->{$ih} eq 'HASH' )
+    {
+      die $self->{errors}->failure( 'options_invalid',
+                                    "Invalid ih dataset in prepared batch\n" );
+    }
+  }
+  return \@pending;
+}
+
+# Callers needing one rollback boundary use verified_batch directly.
+sub verified_batches ( $self, $datasets, %options ) {
+  my @remaining = $self->{errors}->guard(
+    'validate SQL batches',
+    sub {
+      return $self->_batch_keys( $datasets, \%options );
+    }
+  )->@*;
+  my $summary =
+      {ok => 1, batches => 0, attempts => 0, committed => [], rejected => {}};
+  while ( @remaining ) {
+    my @keys = splice @remaining, 0, $self->{sql_batch_size};
+    my %batch;
+    for my $ih ( @keys ) {
+      $batch{$ih} = $datasets->{$ih};
+    }
+    my $result = $self->verified_batch( \%batch, %options );
+    ++$summary->{batches};
+    $summary->{attempts} += $result->{attempts};
+    push @{$summary->{committed}}, @{$result->{committed}};
+    for my $ih ( keys %{$result->{rejected}} ) {
+      $summary->{rejected}{$ih} = $result->{rejected}{$ih};
+    }
+  }
+  if ( $summary->{batches} && !@{$summary->{committed}} ) {
+    $summary->{ok} = 0;
+  }
+  return $summary;
+}
+
 sub verified_batch ( $self, $batch, %options ) {
   return $self->{errors}->guard(
     'verified batch',
     sub {
-      my $dbh = $self->{dbh};
-      unless ( $dbh ) {
-        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
-      }
-      if ( $self->in_transaction ) {
-        die $self->{errors}->failure( 'transaction_active',
-                              "Verified batch requires its own transaction\n" );
-      }
+      my @pending = $self->_batch_keys( $batch, \%options )->@*;
+      my $dbh     = $self->{dbh};
       my ( $write, $read ) = @options{qw(write read)};
-      unless (    ref $batch eq 'HASH'
-               && ref $write eq 'CODE'
-               && ref $read eq 'CODE' )
-      {
-        die $self->{errors}->failure( 'options_invalid',
-                                 "Expected ih map and write/read callbacks\n" );
-      }
-      my @pending = sort keys %$batch;
-      for my $ih ( @pending ) {
-        unless ( $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/
-                 && ref $batch->{$ih} eq 'HASH' )
-        {
-          die $self->{errors}->failure( 'options_invalid',
-                                     "Invalid ih dataset in prepared batch\n" );
-        }
-      }
       my $summary = {ok => 1, attempts => 0, committed => [], rejected => {}};
       return $summary unless @pending;
       my $initial_version;

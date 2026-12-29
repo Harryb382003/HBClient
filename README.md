@@ -61,6 +61,8 @@ Call `$db->transaction(sub { ... })` with a zero-argument callback. Use DB metho
 
 ## Verified batch writes
 
+Use `$db->verified_batches(\%datasets, write => $writer, read => $reader)` for automatic SQL batching. The default is 100 distinct ih keys per transaction. Override with a positive integer constructor option such as `sql_batch_size => 50`. Each ih stays with its children. All keys and record shapes are checked before the first write. Batches run in sorted ih order with independent commits and retry limits. An exception stops later batches without reversing prior commits. On normal return inspect batches, attempts, committed and rejected. This setting is independent of queue sizes.
+
 Use `$db->verified_batch(\%batch, write => $writer, read => $reader)` inside the DB layer for independently replaceable, pre-reconciled datasets. Each exact lowercase v1 or v2 ih identifies one complete expected projection. Do not include two aliases for one logical target. The caller chooses the batch size. No production torrent schema is assumed.
 
 - The writer receives the ih and a deep copy of the record. Return 1 on success or throw. Limit changes to that ih and its own children. No external side effects or transaction control.
