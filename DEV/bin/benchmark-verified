@@ -1,0 +1,130 @@
+use v5.40;
+use common::sense;
+use feature qw(signatures);
+use HBClient::DB;
+use File::Spec;
+use File::Temp;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+use List::Util  qw(shuffle sum);
+$| = 1;
+srand 42;
+my $n     = 5000;
+my @ids   = map { sprintf '%040x', $_ } 0 .. $n;
+my @blobs = map { pack( "N", $_ ) x 1024 } 0 .. $n;
+my @jobs;
+
+for my $size ( 50, 100, 200, 500 ) {
+  for my $files ( 0, 20 ) {
+    for my $mode ( qw(plain save verified reject retry) ) {
+      next if ( $mode eq 'reject' || $mode eq 'retry' ) && !$files;
+      push @jobs, [ $size, $files, $mode ];
+    }
+  }
+}
+for my $round ( 1 .. 3 ) {
+  for my $job ( shuffle @jobs ) {
+    my ( $size, $files, $mode ) = @$job;
+    my $tmp = File::Temp->newdir( DIR => ( $ARGV[0] // File::Spec->tmpdir ) );
+    my $db  = HBClient::DB->new( root => "$tmp" );
+    $db->initialize( create => 1 );
+    my $dbh = $db->{dbh};
+    state $first = 1;
+    if ( $first ) {
+      say STDERR join ' ',
+          map { $dbh->selectrow_array( "pragma $_" ) }
+          qw(journal_mode synchronous page_size);
+      $first = 0;
+    }
+    $dbh->do(
+      "create table torrents(hbid integer primary key,ih text unique,meta blob)"
+    );
+    $dbh->do(
+"create table manifest(hbid integer references torrents, idx integer, filename text,primary key(hbid,idx))"
+    );
+    $dbh->do( "create index names on manifest(filename)" );
+    my $insert = $dbh->prepare( "insert into torrents values(?,?,?)" );
+    $insert->bind_param( 3, '', DBI::SQL_BLOB() );
+    my $child  = $dbh->prepare( "insert into manifest values(?,?,?)" );
+    my $reject = $mode eq 'reject' || $mode eq 'retry';
+    my $row;
+    my $write = sub {
+      $insert->execute( $row, $ids[$row], $files ? $blobs[$row] : '' );
+      for my $index ( 1 .. $files ) {
+        $child->execute( $row, $index, "file-$index-$row" );
+      }
+      return {ok => ( $reject && $row % 20 == 0 ) ? 0 : 1};
+    };
+    my $writer = sub ( $ih, $record ) {
+      my $id = $record->{hbid};
+      $insert->execute( $id, $ih, $record->{meta} );
+      my $index = 0;
+      for my $name ( @{$record->{files}} ) {
+        ++$index;
+        if ( $reject && $id % 20 == 0 && $index == $files ) {
+          $name = 'incorrect';
+        }
+        $child->execute( $id, $index, $name );
+      }
+      return 1;
+    };
+    my $reader = sub ( $keys ) {
+      my $list = join ',', ( '?' ) x @$keys;
+      my $rows =
+          $dbh->selectall_arrayref(
+                        "SELECT ih,hbid,meta FROM torrents WHERE ih IN ($list)",
+                        undef, @$keys );
+      my %actual;
+      for my $record ( @$rows ) {
+        $actual{$record->[0]} =
+            {hbid => $record->[1], meta => $record->[2], files => []};
+      }
+      if ( $files ) {
+        my $names =
+            $dbh->selectall_arrayref(
+"SELECT ih,idx,filename FROM torrents JOIN manifest USING(hbid) WHERE ih IN ($list)",
+          undef, @$keys );
+        for my $item ( @$names ) {
+          $actual{$item->[0]}{files}[ $item->[1] - 1 ] = $item->[2];
+        }
+      }
+      return \%actual;
+    };
+    my @times;
+    for ( my $offset = 0 ; $offset < $n ; $offset += $size ) {
+      my %batch = map {
+        my $id = $_;
+        $ids[$id] => {
+                      hbid  => $id,
+                      meta  => $files ? $blobs[$id] : '',
+                      files => [ map {"file-$_-$id"} 1 .. $files ]}
+      } $offset + 1 .. $offset + $size;
+      my $start = clock_gettime( CLOCK_MONOTONIC );
+      if ( $mode eq 'verified' || $mode eq 'retry' ) {
+        $db->verified_batch( \%batch, write => $writer, read => $reader );
+      } else {
+        $db->transaction(
+          sub {
+            for my $id ( $offset + 1 .. $offset + $size ) {
+              $row = $id;
+              if   ( $mode eq 'plain' ) { $write->() }
+              else                      { $db->savepoint( $write ) }
+            }
+            return {ok => 1};
+          } );
+      }
+      push @times, 1000 * ( clock_gettime( CLOCK_MONOTONIC ) - $start );
+    }
+    my $expected = $reject ? 4750 : $n;
+    die
+        unless $dbh->selectrow_array( 'select count(*) from torrents' ) ==
+        $expected
+        && $dbh->selectrow_array( 'select count(*) from manifest' ) ==
+        $expected * $files;
+    die if $dbh->selectrow_arrayref( "pragma foreign_key_check" );
+    say join ' ', $round, $size, $files, $mode, sum( @times ), @times;
+    undef $write;
+    undef $insert;
+    undef $child;
+    $db->close;
+  }
+}

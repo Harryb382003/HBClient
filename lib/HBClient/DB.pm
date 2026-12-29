@@ -3,6 +3,7 @@ use v5.40;
 use common::sense;
 use feature qw(signatures);
 use DBI;
+use Storable ();
 use HBClient::Errors;
 use DBD::SQLite::Constants
     qw(SQLITE_OPEN_READONLY SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE);
@@ -71,10 +72,11 @@ sub _connect ( $path, $flags ) {
                           "dbi:SQLite:dbname=$path",
                           '', '',
                           {
-                           RaiseError        => 1,
-                           PrintError        => 0,
-                           AutoCommit        => 1,
-                           sqlite_open_flags => $flags
+                           RaiseError                       => 1,
+                           PrintError                       => 0,
+                           AutoCommit                       => 1,
+                           sqlite_use_immediate_transaction => 1,
+                           sqlite_open_flags                => $flags
                           } );
   $dbh->sqlite_busy_timeout( 3000 );
   $dbh->do( 'PRAGMA foreign_keys = ON' );
@@ -123,6 +125,150 @@ sub _validate ( $self, $dbh, $full = 0 ) {
     }
   }
   return {database_id => $identity, schema_version => $version};
+}
+
+# Compare the intended projection, including every ordered manifest entry.
+# Return the first differing field per ih. Never log raw metainfo or secrets.
+sub _difference ( $expected, $actual, $path ) {
+  my $type = ref $expected;
+  if ( $type ne ref $actual ) { return "$path: structure differs"; }
+  if ( $type eq 'HASH' ) {
+
+   # Only submitted keys are authoritative. A missing key differs from SQL NULL.
+    for my $key ( sort keys %$expected ) {
+      unless ( exists $actual->{$key} ) { return "$path.$key: missing"; }
+      my $difference =
+          _difference( $expected->{$key}, $actual->{$key}, "$path.$key" );
+      if ( defined $difference ) { return $difference; }
+    }
+  } elsif ( $type eq 'ARRAY' ) {
+    if ( @$expected != @$actual ) {
+      return
+            "$path: expected "
+          . scalar( @$expected )
+          . " entries, retrieved "
+          . scalar( @$actual );
+    }
+    for my $index ( 0 .. $#$expected ) {
+      my $difference = _difference( $expected->[$index], $actual->[$index],
+                                    "$path\[$index\]" );
+      if ( defined $difference ) { return $difference; }
+    }
+  } elsif ( $type ) {
+    die "Unsupported verification value\n";
+  } elsif ( defined $expected != defined $actual
+            || ( defined $expected && $expected ne $actual ) )
+  {
+    return "$path: value differs";
+  }
+  return undef;
+}
+
+sub verified_batch ( $self, $batch, %options ) {
+  return $self->{errors}->guard(
+    'verified batch',
+    sub {
+      my $dbh = $self->{dbh};
+      unless ( $dbh ) {
+        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+      }
+      if ( $self->in_transaction ) {
+        die $self->{errors}->failure( 'transaction_active',
+                              "Verified batch requires its own transaction\n" );
+      }
+      my ( $write, $read ) = @options{qw(write read)};
+      unless (    ref $batch eq 'HASH'
+               && ref $write eq 'CODE'
+               && ref $read eq 'CODE' )
+      {
+        die $self->{errors}->failure( 'options_invalid',
+                                 "Expected ih map and write/read callbacks\n" );
+      }
+      my @pending = sort keys %$batch;
+      for my $ih ( @pending ) {
+        unless ( $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/
+                 && ref $batch->{$ih} eq 'HASH' )
+        {
+          die $self->{errors}->failure( 'options_invalid',
+                                     "Invalid ih dataset in prepared batch\n" );
+        }
+      }
+      my $summary = {ok => 1, attempts => 0, committed => [], rejected => {}};
+      return $summary unless @pending;
+      my $initial_version;
+      for my $attempt ( 1, 2 ) {
+        $summary->{attempts} = $attempt;
+        my %differences;
+        my $result = $self->_transaction(
+          $dbh,
+          sub {
+         # Reconciliation may be stale if another connection committed during
+         # the gap between rollback and retry. Require fresh input in that case.
+            my ( $version ) = $dbh->selectrow_array( 'PRAGMA data_version' );
+            $initial_version //= $version;
+            if ( $version != $initial_version ) {
+              die $self->{errors}->failure( 'verification_retry_failed',
+                       "Database changed between attempts; reconcile again\n" );
+            }
+            for my $ih ( @pending ) {
+
+              # A writer must never alter the verification baseline.
+              my $success = $write->( $ih, Storable::dclone( $batch->{$ih} ) );
+              unless ( defined $success && !ref $success && $success eq '1' ) {
+                die "Batch write failed for $ih\n";
+              }
+            }
+            my $rows = $read->( [@pending] );
+            unless ( ref $rows eq 'HASH' ) {
+              die "Verification query failed\n";
+            }
+            my %requested = map { $_ => 1 } @pending;
+            for my $ih ( keys %$rows ) {
+              unless ( $requested{$ih} ) {
+                die "Verification returned an unexpected ih\n";
+              }
+            }
+            for my $ih ( @pending ) {
+              unless ( exists $rows->{$ih} ) {
+                $differences{$ih} = 'missing dataset';
+                next;
+              }
+              my $difference =
+                  _difference( $batch->{$ih}, $rows->{$ih}, 'dataset' );
+              if ( defined $difference ) { $differences{$ih} = $difference; }
+            }
+            return {ok => keys( %differences ) ? 0 : 1};
+          } );
+        if ( $result->{ok} ) {
+          $summary->{committed} = [@pending];
+          return $summary;
+        }
+
+        # Record evidence after rollback, before a retry could itself fail.
+        for my $ih ( sort keys %differences ) {
+          $summary->{rejected}{$ih} = $differences{$ih};
+          $self->{errors}->report(
+                                   condition => 'verification_mismatch',
+                                   operation => 'verified batch',
+                                   scope     => 'TORRENT',
+                                   ih        => $ih,
+                                   attempt   => $attempt,
+                                   variant   => $differences{$ih},
+                                   message   => $differences{$ih} );
+        }
+        if ( $attempt == 2 ) {
+          die $self->{errors}->failure(
+            'verification_retry_failed',
+"Batch verification failed on second attempt; no records committed\n"
+          );
+        }
+        @pending = grep { !exists $differences{$_} } @pending;
+        unless ( @pending ) {
+          $summary->{ok} = 0;
+          return $summary;
+        }
+      }
+    } );
 }
 
 sub in_transaction ( $self ) {

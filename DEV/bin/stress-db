@@ -1,0 +1,290 @@
+#!/usr/bin/env perl
+use v5.40;
+use common::sense;
+use feature qw(signatures);
+use FindBin qw($RealBin);
+use lib "$RealBin/../../lib";
+use HBClient::DB;
+use File::Temp;
+use List::Util  qw(shuffle);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+use POSIX       ();
+use Test::More;
+
+# No profile argument by design. Only the freshly created profiles are writable.
+my $count = shift // 100000;
+my $seed  = shift // 42148;
+unless (    $count =~ /\A[1-9][0-9]*\z/
+         && $count % 100 == 0
+         && $seed =~ /\A[0-9]+\z/
+         && !@ARGV )
+{
+  die "Usage: stress-db [torrent_count_multiple_of_100 [seed]]\n";
+}
+srand $seed;
+$| = 1;
+diag
+"Perl $^V SQLite $DBD::SQLite::sqlite_version count=$count seed=$seed batch=100";
+my @values = ( undef, 0, '', '0', 'text', 42, 'one two' );
+my @reference;
+for my $id ( 1 .. $count ) {
+  my @sizes = map { int rand 10000000 } 1 .. 10;
+  $sizes[0] = 0;
+
+  # Compact tuples keep the oracle independent of the nested reader.
+  $reference[$id] = [
+        sprintf( '%040x', $id ),
+        "item-$id",
+        $values[ int rand @values ],
+        pack( 'N*', @sizes ) ];
+}
+
+sub same ( $left, $right ) {
+  return !defined $right unless defined $left;
+  return defined $right && $left eq $right;
+}
+
+sub audit ( $root, $phase ) {
+  my $reader = DBI->connect(
+                             "dbi:SQLite:dbname=$root/hbclient.db",
+                             '', '',
+                             {
+                              RaiseError        => 1,
+                              PrintError        => 0,
+                              sqlite_open_flags => 1
+                             } );
+  my $rows =
+      $reader->prepare( 'SELECT hbid,ih,name,note FROM items ORDER BY hbid' );
+  $rows->execute;
+  my $id = 0;
+  while ( my $row = $rows->fetchrow_arrayref ) {
+    ++$id;
+    my $expected = $reference[$id];
+    unless (    $expected
+             && $row->[0] == $id
+             && $row->[1] eq $expected->[0]
+             && $row->[2] eq $expected->[1]
+             && same( $row->[3], $expected->[2] ) )
+    {
+      die "$phase: unexpected parent at $id\n";
+    }
+  }
+  is $id, $count, "$phase all parent records";
+  my $files = $reader->prepare(
+                      'SELECT hbid,idx,bytes FROM manifest ORDER BY hbid,idx' );
+  $files->execute;
+  my $index = 0;
+  my @sizes;
+  while ( my $row = $files->fetchrow_arrayref ) {
+    my $parent = int( $index / 10 ) + 1;
+    my $slot   = $index % 10;
+    unless ( $slot ) { @sizes = unpack( 'N*', $reference[$parent][3] ) }
+    unless (    $row->[0] == $parent
+             && $row->[1] == $slot
+             && defined $row->[2]
+             && $row->[2] == $sizes[$slot] )
+    {
+      die "$phase: unexpected manifest at $parent/$slot\n";
+    }
+    ++$index;
+  }
+  is $index, 10 * $count, "$phase all manifest records";
+  is $reader->selectrow_array( 'PRAGMA integrity_check' ), 'ok',
+      "$phase SQLite integrity";
+  ok !$reader->selectrow_arrayref( 'PRAGMA foreign_key_check' ),
+      "$phase foreign keys";
+  $reader->disconnect;
+  diag "$phase database bytes=" . ( -s "$root/hbclient.db" );
+}
+
+my $root;
+my $plain_elapsed;
+for my $mode ( qw(plain verified) ) {
+  $root = File::Temp->newdir();
+  my $db = HBClient::DB->new( root => "$root" );
+  $db->initialize( create => 1 );
+  my $dbh = $db->{dbh};
+  $dbh->do(
+'CREATE TABLE items(hbid INTEGER PRIMARY KEY,ih TEXT UNIQUE,name TEXT NOT NULL,note)'
+  );
+  $dbh->do(
+'CREATE TABLE manifest(hbid INTEGER REFERENCES items,idx INTEGER,bytes INTEGER,PRIMARY KEY(hbid,idx))'
+  );
+  my $insert = $dbh->prepare( 'INSERT INTO items VALUES(?,?,?,?)' );
+  my $child  = $dbh->prepare( 'INSERT INTO manifest VALUES(?,?,?)' );
+  my $writer = sub ( $ih, $record ) {
+    my $id = $record->{hbid};
+    $insert->execute( $id, $ih, $record->{name}, $record->{note} );
+    my $index = 0;
+    for my $size ( @{$record->{files}} ) {
+      $child->execute( $id, $index++, $size );
+    }
+    return 1;
+  };
+  my $read = sub ( $keys ) {
+    my $list = join ',', ( '?' ) x @$keys;
+    my $rows = $dbh->selectall_hashref(
+                      "SELECT ih,hbid,name,note FROM items WHERE ih IN ($list)",
+                      'ih', undef, @$keys );
+    my $files = $dbh->selectall_arrayref(
+"SELECT ih,idx,bytes FROM items JOIN manifest USING(hbid) WHERE ih IN ($list)",
+      undef, @$keys );
+    for my $file ( @$files ) {
+      $rows->{$file->[0]}{files}[ $file->[1] ] = $file->[2];
+    }
+    return $rows;
+  };
+  my $elapsed = 0;
+  for ( my $offset = 0 ; $offset < $count ; $offset += 100 ) {
+    my %batch;
+    for my $id ( $offset + 1 .. $offset + 100 ) {
+      my ( $ih, $name, $note, $packed ) = @{$reference[$id]};
+      $batch{$ih} = {
+                     hbid  => $id,
+                     name  => $name,
+                     note  => $note,
+                     files => [ unpack( 'N*', $packed ) ]};
+    }
+    my $start = clock_gettime( CLOCK_MONOTONIC );
+    if ( $mode eq 'plain' ) {
+      $db->transaction(
+        sub {
+          for my $ih ( sort keys %batch ) { $writer->( $ih, $batch{$ih} ) }
+          return {ok => 1};
+        } );
+    } else {
+      my $result =
+          $db->verified_batch( \%batch, write => $writer, read => $read );
+      unless ( $result->{attempts} == 1 && @{$result->{committed}} == 100 ) {
+        die "Unexpected clean rejection\n";
+      }
+    }
+    $elapsed += clock_gettime( CLOCK_MONOTONIC ) - $start;
+  }
+  diag sprintf '%s %.3fs %.0f transactions/s %.0f torrents/s %.0f rows/s',
+      $mode, $elapsed, $count / 100 / $elapsed, $count / $elapsed,
+      11 * $count / $elapsed;
+  audit( $root, $mode );
+  if ( $mode eq 'plain' ) { $plain_elapsed = $elapsed; $db->close; next }
+  diag sprintf 'Verified overhead %.1f%%',
+      100 * ( $elapsed / $plain_elapsed - 1 );
+
+  # Revisit every ih in shuffled order. Only one field is submitted.
+  my @ids         = shuffle( 1 .. $count );
+  my $update_note = $dbh->prepare( 'UPDATE items SET note=? WHERE ih=?' );
+  my $update_name = $dbh->prepare( 'UPDATE items SET name=? WHERE ih=?' );
+  my %bad;
+  my $attempt        = 0;
+  my $second_failure = 0;
+  my $update         = sub ( $ih, $record ) {
+    if ( exists $record->{note} ) {
+      my $wrong = $bad{$ih} || ( $second_failure && $attempt );
+      $update_note->execute( $wrong ? 'wrong' : $record->{note}, $ih );
+    } else {
+      $update_name->execute( $record->{name}, $ih );
+    }
+    return 1;
+  };
+  my $read_updates = sub ( $keys ) {
+    ++$attempt;
+    my $list = join ',', ( '?' ) x @$keys;
+    return
+        $dbh->selectall_hashref( "SELECT * FROM items WHERE ih IN ($list)",
+                                 'ih', undef, @$keys );
+  };
+  my %operations = ( write => $update, read => $read_updates );
+  my ( $retries, $rejections ) = ( 0, 0 );
+  for ( my $offset = 0 ; $offset < $count ; $offset += 100 ) {
+    my ( %batch, %changes );
+    %bad     = ();
+    $attempt = 0;
+    for my $slot ( 0 .. 99 ) {
+      my $id = $ids[ $offset + $slot ];
+      my $ih = $reference[$id][0];
+      if ( $offset % 1000 == 0 && $slot < 3 ) { $bad{$ih} = 1 }
+      my $field = $bad{$ih} || rand() < 0.5 ? 2             : 1;
+      my $value = $field == 2 ? $values[ int rand @values ] : "renamed-$id";
+      $changes{$id} = [ $field, $value ];
+      $batch{$ih}   = {$field == 2 ? 'note' : 'name' => $value};
+    }
+    my $result = $db->verified_batch( \%batch, %operations );
+    unless (    $result->{attempts} == ( %bad ? 2 : 1 )
+             && @{$result->{committed}} == 100 - keys( %bad )
+             && join( ',', sort keys %bad ) eq
+             join( ',', sort keys %{$result->{rejected}} ) )
+    {
+      die "Unexpected retry outcome at $offset\n";
+    }
+    $retries    += $attempt - 1;
+    $rejections += keys %bad;
+    for my $id ( keys %changes ) {
+      next if $bad{$reference[$id][0]};
+      my ( $field, $value ) = @{$changes{$id}};
+      $reference[$id][$field] = $value;
+    }
+  }
+  diag "Partial updates: $retries retries, $rejections rejected";
+  audit( $root, 'updates' );
+
+  my %batch = map { $reference[$_][0] => {note => 'reject'} } 1 .. 100;
+  %bad = map { $_ => 1 } keys %batch;
+  my $all = $db->verified_batch( \%batch, %operations );
+  is scalar( keys %{$all->{rejected}} ), 100, 'all defective';
+  is $all->{attempts},                   1,   'no empty retry';
+  %bad            = ( $reference[1][0] => 1 );
+  $attempt        = 0;
+  $second_failure = 1;
+  eval { $db->verified_batch( \%batch, %operations ) };
+  like $@, qr/second attempt/, 'second failure aborts';
+  is $attempt, 2, 'single retry enforced';
+  audit( $root, 'rejections' );
+  $db->close;
+}
+
+# No DB handles are open at fork. The child exits without Perl cleanup.
+my $pid = fork;
+unless ( defined $pid ) { die "fork failed: $!" }
+unless ( $pid ) {
+  my $child = HBClient::DB->new( root => "$root" );
+  $child->initialize;
+  $child->transaction(
+    sub {
+      $child->{dbh}->do( "UPDATE items SET name='interrupted'" );
+      POSIX::_exit( 42 );
+    } );
+  POSIX::_exit( 43 );
+}
+waitpid( $pid, 0 );
+is $?, 42 << 8, 'writer exited before commit';
+my $db = HBClient::DB->new( root => "$root" );
+$db->initialize;
+my $other = DBI->connect( "dbi:SQLite:dbname=$root/hbclient.db",
+                          '', '', {RaiseError => 1, PrintError => 0} );
+$other->sqlite_busy_timeout( 20 );
+my $start = clock_gettime( CLOCK_MONOTONIC );
+$db->transaction(
+  sub {
+    eval { $other->do( "UPDATE items SET name='conflicting' WHERE hbid=1" ) };
+    like $@, qr/locked/, 'concurrent writer times out';
+    return {ok => 1};
+  } );
+diag sprintf 'Contention test %.2f ms',
+    1000 * ( clock_gettime( CLOCK_MONOTONIC ) - $start );
+ok $other->do( 'UPDATE items SET name=name WHERE hbid=1' ),
+    'writer resumes after commit';
+$other->disconnect;
+$db->close;
+audit( $root, 'recovery' );
+my ( $expected, $actual ) = ( undef, undef );
+for ( 1 .. 64 ) {
+  $expected = {next => $expected};
+  $actual   = {next => $actual, extra => 42};
+}
+is HBClient::DB::_difference( $expected, $actual, 'root' ), undef,
+    '64 nested hashes with extra fields';
+my $leaf = $actual;
+for ( 1 .. 63 ) { $leaf = $leaf->{next} }
+$leaf->{next} = 0;
+like HBClient::DB::_difference( $expected, $actual, 'root' ),
+    qr/value differs/, 'nested undef versus zero';
+done_testing;

@@ -58,3 +58,19 @@ Call `$db->transaction(sub { ... })` with a zero-argument callback. Use DB metho
 - A nested transaction uses a savepoint. Explicit `$db->savepoint(sub { ... })` requires an active transaction. Check scope with `$db->in_transaction`.
 - Exceptions and invalid results abort the entire transaction. Catching a savepoint exception inside a callback cannot turn it into a successful commit. A failed outer rollback closes the connection and requires explicit reinitialization.
 - Backup and close are prohibited during transactions. Migrations share the outer transaction implementation and remain all-or-nothing.
+
+## Verified batch writes
+
+Use `$db->verified_batch(\%batch, write => $writer, read => $reader)` inside the DB layer for independently replaceable, pre-reconciled datasets. Each exact lowercase v1 or v2 ih identifies one complete expected projection. Do not include two aliases for one logical target. The caller chooses the batch size. No production torrent schema is assumed.
+
+- The writer receives the ih and a deep copy of the record. Return 1 on success or throw. Limit changes to that ih and its own children. No external side effects or transaction control.
+- The reader receives the requested ih list and returns a hash keyed by ih from the same connection. Read independently and include all intended fields and children in stable order. Reject duplicate keys and ambiguous associations before constructing the map. Throw on query failure. An absent key means a verified omission.
+- Use plain hashes, ordered arrays, scalars and undef. At every hash level, submitted keys must exist even when their value is undef. Ignore additional retrieved fields. Array lengths and order remain exact. Scalar comparison is exact string equality, including binary strings. Normalize representations before submission where appropriate. The engine cannot detect unrelated changes outside the reader's projection.
+- Inspect both committed (list) and rejected (ih to first differing field) on return. Partial success has ok=1. All rejected has ok=0. Empty input is a successful no-op. Mismatches reach Errors.pm after rollback without logging raw field values. Only mismatches permit one retry. A second mismatch, unexpected ih, concurrent change between attempts or SQL failure raises an exception.
+- Run `perl -Ilib DEV/bin/benchmark-verified` with Perlbrew from the checkout. Output columns are round, batch size, files per torrent, mode, total milliseconds and individual batch durations in milliseconds. Benchmark profiles are disposable.
+
+## Database stress test
+
+From the checkout, run `/usr/bin/time -l perl DEV/bin/stress-db` with Perlbrew. Optional arguments are torrent count (a positive multiple of 100) and random seed. Defaults are 100000 and 42148. For a quick check use `perl DEV/bin/stress-db 1000`.
+
+The utility creates temporary profiles and accepts no database path. It compares plain and verified insert times, applies shuffled partial updates with deliberate mismatches, tests retry limits and competing writers, and exits a child process mid-transaction. A separate reader compares all synthetic rows against an in-memory reference after each phase. Use the timer's maximum resident set size for process memory including the reference dataset.
