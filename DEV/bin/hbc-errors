@@ -1,0 +1,54 @@
+#!/usr/bin/env perl
+use v5.40;
+use common::sense;
+use feature qw(signatures);
+use JSON::PP;
+use Fcntl qw(:flock);
+
+# Read the developer log directly so a second copy of profile data
+# never lands in the project. Row numbers apply only to this snapshot.
+my ( $root, $number ) = @ARGV;
+unless (    defined $root
+         && @ARGV <= 2
+         && ( !defined $number || $number =~ /\A[1-9][0-9]*\z/ ) )
+{
+  die "Usage: hbc-errors PROFILE_DIRECTORY [ROW]\n";
+}
+my $file = "$root/DEV/errors.log";
+my $lock;
+unless ( open $lock, '<', "$file.lock" ) {
+  die "Cannot open diagnostic lock: $!\n";
+}
+unless ( flock $lock, LOCK_SH ) { die "Cannot lock diagnostics: $!\n"; }
+my %groups;
+for my $path ( "$file.1", $file ) {
+  next unless -f $path;
+  my $input;
+  unless ( open $input, '<:raw', $path ) {
+    die "Cannot read diagnostics: $!\n";
+  }
+  while ( my $line = <$input> ) {
+    my $entry = eval { decode_json( $line ) };
+    unless ( ref $entry eq 'HASH' && $entry->{format} eq 'hbc.diagnostic.v1' ) {
+      warn "Skipping invalid diagnostic\n";
+      next;
+    }
+    my $group = $groups{$entry->{signature}} //= {count => 0};
+    $group->{count} += $entry->{occurrences} // 1;
+    $group->{example} = $entry;
+  }
+}
+close $lock;
+my @keys = sort { $groups{$b}{count} <=> $groups{$a}{count} || $a cmp $b }
+    keys %groups;
+my $json = JSON::PP->new->ascii->canonical->allow_nonref;
+if ( defined $number ) {
+  if ( $number > @keys ) { die "Unknown report row\n"; }
+  print $json->pretty->encode( $groups{$keys[ $number - 1 ]} );
+} else {
+  my $index = 0;
+  for my $key ( @keys ) {
+    printf "%4d %6d %s\n", ++$index, $groups{$key}{count},
+        $json->encode( $key );
+  }
+}
