@@ -33,3 +33,18 @@ Use `report(condition => ..., operation => ..., message => ..., severity => ...,
 HBClient::Errors diagnoses failures and builds diagnostic records. HBClient::Log owns file output, sampling, rotation and STDERR fallback. Other callers can use `$log->write_record('logs/activity.log', $record)` directly. Supply safe structured fields and use `HBClient::Log::clean` on untrusted text before logging.
 
 Ship lib/ and share/ without the repository DEV/ directory. The profile's DEV/errors.log still works. To enable Git revision details in a checkout, add DEV/lib to Perl's module search path. Run `prove -l -I DEV/lib t` for development or `prove -l t` without that path. Only Errors::diagnose requests the optional provider.
+
+## Backup storage
+
+Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.
+
+- Execution requires the current SQLite page count times page size plus the reserve. An unknown capacity blocks the attempt.
+- The forecast uses the larger of current size and the mean size of the newest retained snapshots. Multiply by unfilled slots plus the space multiplier, then add the reserve. A forecast warning permits a backup if the execution threshold is met.
+- Verified snapshots use UTC names like `hbclient-20261229-140000-123456.db`. Only matching names with this database identity participate. Older randomly named backups, symlinks and unrelated databases are left alone. Normally the oldest excess snapshot is retired after publishing a verified replacement. At most one snapshot is retired per attempt. Failed cleanup is reported and may leave extra files.
+- These checks estimate space and cannot prevent competing writes or filesystem errors. Keep independent off-volume backups.
+
+### Early rotation
+
+Constructor options default to `early_rotation => 1` and `minimum_retained => 2`. Set the former to 0 to require space for the replacement before retiring anything. The minimum may be increased. It applies only to early retirement, which is unavailable at or below that count.
+
+Only an actual backup attempt below the execution threshold can trigger early retirement. HBClient verifies the managed snapshots and checks that the oldest alone could cover the shortfall without dipping into the reserve. After retiring it, HBClient logs a warning and measures free space again. If space is still low or the replacement fails, the old snapshot is already gone. No second retirement occurs. Capacity forecasts, startup checks and warning-only conditions never cause early retirement.

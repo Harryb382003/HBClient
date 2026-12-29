@@ -10,6 +10,10 @@ use Digest::SHA    qw(sha256_hex);
 use File::Basename qw(dirname);
 use File::Spec;
 use File::Temp;
+use Fcntl       qw(:DEFAULT :flock O_NOFOLLOW);
+use List::Util  qw(min max);
+use POSIX       qw(ceil strftime);
+use Time::HiRes qw(gettimeofday);
 
 my $migration_root =
     File::Spec->rel2abs( dirname( __FILE__ ) . '/../../share/migrations' );
@@ -27,11 +31,37 @@ sub new ( $class, %options ) {
         die $errors->failure( 'profile_invalid',
                               "Expected an existing profile directory\n" );
       }
+      my $early_rotation   = $options{early_rotation}   // 1;
+      my $minimum_retained = $options{minimum_retained} // 2;
+      unless (    $early_rotation =~ /\A[01]\z/
+               && $minimum_retained =~ /\A[1-9][0-9]*\z/
+               && $minimum_retained >= 2 )
+      {
+        die $errors->failure( 'options_invalid',
+                              "Invalid early rotation settings\n" );
+      }
+      my $retain     = $options{retain}           // 3;
+      my $multiplier = $options{space_multiplier} // 1.5;
+      my $reserve    = $options{reserve_percent}  // 2;
+      unless (    $retain =~ /\A[1-9][0-9]*\z/
+               && $multiplier =~ /\A[0-9]+(?:[.][0-9]+)?\z/
+               && $multiplier >= 1
+               && $reserve =~ /\A[0-9]+(?:[.][0-9]+)?\z/
+               && $reserve < 100 )
+      {
+        die $errors->failure( 'options_invalid', "Invalid backup settings\n" );
+      }
       return
           bless {
-                 errors     => $errors,
-                 root       => File::Spec->rel2abs( $root ),
-                 migrations => $options{migrations} // $migration_root
+                 early_rotation   => $early_rotation,
+                 minimum_retained => $minimum_retained,
+                 retain           => $retain,
+                 space_multiplier => $multiplier,
+                 reserve_percent  => $reserve,
+                 space_probe      => $options{space_probe},
+                 errors           => $errors,
+                 root             => File::Spec->rel2abs( $root ),
+                 migrations       => $options{migrations} // $migration_root
           }, $class;
     } );
 }
@@ -251,6 +281,7 @@ sub initialize ( $self, %options ) {
       }
       my $status = $self->_validate( $dbh );
       $self->{dbh} = $dbh;
+      $self->_check_next_backup( $dbh );
       return $status;
     } );
 }
@@ -270,27 +301,278 @@ sub backup ( $self ) {
   return $self->{errors}->guard( "backup", sub { $self->_backup_snapshot } );
 }
 
-sub _backup_snapshot ( $self ) {
-  my $dbh = $self->{dbh} // $self->{working};
-  unless ( defined $dbh ) {
+sub backup_status ( $self ) {
+  return
+      $self->{errors}->guard(
+                          'backup status',
+                          sub { return $self->_storage_status( $self->{dbh} ); }
+      );
+}
+
+sub _storage_status ( $self, $dbh ) {
+  unless ( $dbh ) {
     die $self->{errors}->failure( 'database_closed', "Database closed\n" );
   }
   my $directory = "$self->{root}/backups";
-  unless ( -d $directory ) {
-    unless ( mkdir( $directory, 0700 ) ) {
+  if ( -l $directory || ( -e $directory && !-d $directory ) ) {
+    die $self->{errors}
+        ->failure( 'backup_failed', "Backup directory unavailable\n" );
+  }
+  my ( $identity ) =
+      $dbh->selectrow_array( 'SELECT database_id FROM database_info' );
+  my @snapshots;
+  if ( -d $directory ) {
+    my $entries;
+    unless ( opendir( $entries, $directory ) ) {
       die $self->{errors}->failure( 'backup_failed', "Backup directory: $!" );
     }
+    for my $name ( sort readdir $entries ) {
+      next unless $name =~ /\Ahbclient-\d{8}-\d{6}-\d{6}\.db\z/;
+      my $path = "$directory/$name";
+      next if -l $path || !-f $path;
+
+      # Never count or retire a different profile's database.
+      my $owned = eval {
+        my $copy = _connect( $path, SQLITE_OPEN_READONLY );
+        my ( $id ) =
+            $copy->selectrow_array( 'SELECT database_id FROM database_info' );
+        $copy->disconnect;
+        $id eq $identity;
+      };
+      if ( $owned ) { push @snapshots, $path; }
+    }
+    closedir $entries;
   }
+
+  # Use the destination filesystem even when backups are on another mount.
+  my $target = -d $directory ? $directory : $self->{root};
+  my ( $capacity, $available );
+  if ( $self->{space_probe} ) {
+    ( $capacity, $available ) = $self->{space_probe}->( $target );
+  } else {
+    local $ENV{LC_ALL} = 'C';
+    my $pipe;
+    unless ( open( $pipe, '-|', '/bin/df', '-Pk', $target ) ) {
+      die $self->{errors}
+          ->failure( 'backup_probe_failed', "Cannot run df: $!" );
+    }
+    my @lines = <$pipe>;
+    if (    close( $pipe )
+         && @lines == 2
+         && $lines[1] =~ /^.*?\s+(\d+)\s+\d+\s+(\d+)\s+\d+%\s+/ )
+    {
+      ( $capacity, $available ) = ( $1 * 1024, $2 * 1024 );
+    }
+  }
+  unless (    defined $capacity
+           && $capacity =~ /\A[1-9]\d*\z/
+           && defined $available
+           && $available =~ /\A\d+\z/
+           && $available <= $capacity )
+  {
+    die $self->{errors}->failure( 'backup_probe_failed',
+                                  "Cannot determine available backup space\n" );
+  }
+
+  # SQLite page count includes committed pages even before a WAL checkpoint.
+  my ( $pages )     = $dbh->selectrow_array( 'PRAGMA page_count' );
+  my ( $page_size ) = $dbh->selectrow_array( 'PRAGMA page_size' );
+  my $current       = $pages * $page_size;
+  my $count         = scalar @snapshots;
+  my $sample_count  = min( $count, $self->{retain} );
+  my $total         = 0;
+  for my $offset ( 1 .. $sample_count ) {
+    $total += -s $snapshots[ -$offset ];
+  }
+  my $average   = $sample_count ? $total / $sample_count : $current;
+  my $reserve   = ceil( $capacity * $self->{reserve_percent} / 100 );
+  my $missing   = $self->{retain} - $sample_count;
+  my $execution = $reserve + $current;
+  my $warning =
+      $reserve +
+      ceil(
+         ( $missing + $self->{space_multiplier} ) * max( $current, $average ) );
+  my $level = 'normal';
+  if    ( $available < $execution ) { $level = 'blocked' }
+  elsif ( $available < $warning )   { $level = 'warning' }
+  return {
+          level           => $level,
+          backups         => \@snapshots,
+          count           => $count,
+          average_bytes   => $average,
+          current_bytes   => $current,
+          available_bytes => $available,
+          reserve_bytes   => $reserve,
+          execution_bytes => $execution,
+          warning_bytes   => $warning};
+}
+
+# Startup and post-backup checks are advisory. A failed probe must not
+# turn a successful open or a verified snapshot into an apparent failure.
+sub _check_next_backup ( $self, $dbh, $status = undef ) {
+  my $errors = $self->{errors};
+  unless ( $status ) {
+    $status = eval { $self->_storage_status( $dbh ) };
+    unless ( $status ) {
+      my $failure = $@;
+      my $message = ref $failure eq 'HASH' ? $failure->{message} : "$failure";
+      $errors->report(
+                       condition => 'backup_probe_failed',
+                       severity  => 'WARNING',
+                       operation => 'backup forecast',
+                       message   => $message );
+      warn "Cannot forecast backup storage: $message\n";
+      return;
+    }
+  }
+  return if $status->{level} eq 'normal';
+  my $blocked = $status->{level} eq 'blocked';
+  my $threshold =
+      $blocked ? $status->{execution_bytes} : $status->{warning_bytes};
+  my $message =
+      $blocked
+      ? 'Not enough space for the next backup'
+      : 'Low space for the full backup rotation';
+  $message .= sprintf(
+                       "; free at least %d MiB on the backup volume.\n",
+                       ceil(
+                           ( $threshold - $status->{available_bytes} ) / 1048576
+                       ) );
+  $errors->report(
+                   condition => 'backup_space_low',
+                   operation => 'backup forecast',
+                   severity  => 'WARNING',
+                   message   => $message );
+  warn $message;
+}
+
+sub _backup_snapshot ( $self ) {
+  my $dbh    = $self->{dbh} // $self->{working};
+  my $errors = $self->{errors};
+  unless ( $dbh ) {
+    die $errors->failure( 'database_closed', "Database closed\n" );
+  }
+  my $directory = "$self->{root}/backups";
+  if ( -l $directory || ( !-d $directory && !mkdir( $directory, 0700 ) ) ) {
+    die $errors->failure( 'backup_failed', "Backup directory: $!" );
+  }
+  my $lock;
+  unless (
+           sysopen( $lock, "$directory/.rotation.lock",
+                    O_CREAT | O_WRONLY | O_NOFOLLOW, 0600 )
+           && flock( $lock, LOCK_EX | LOCK_NB ) )
+  {
+    die $errors->failure( 'backup_failed', "Backup rotation unavailable: $!" );
+  }
+  my $status = $self->_storage_status( $dbh );
+
+  # Early retirement is a last resort. Never use it to satisfy a forecast.
+  my $retired_early = 0;
+  if (    $status->{level} eq 'blocked'
+       && $self->{early_rotation}
+       && $status->{count} > $self->{minimum_retained} )
+  {
+    my ( $oldest, @survivors ) = @{$status->{backups}};
+    my @original  = lstat $oldest;
+    my $shortfall = $status->{execution_bytes} - $status->{available_bytes};
+
+    # Hard links and sparse files can overstate what unlink will free.
+    if (    @original
+         && -f _
+         && $original[3] == 1
+         && min( $original[7], $original[12] * 512 ) >= $shortfall )
+    {
+      my ( $identity ) =
+          $dbh->selectrow_array( 'SELECT database_id FROM database_info' );
+      my $safe = eval {
+        for my $snapshot ( $oldest, @survivors ) {
+          my @metadata = lstat $snapshot;
+          unless ( @metadata && -f _ && $metadata[3] == 1 ) {
+            die "Unsafe backup file\n";
+          }
+          my $candidate = _connect( $snapshot, SQLITE_OPEN_READONLY );
+          my $verified  = $self->_validate( $candidate, 1 );
+          $candidate->disconnect;
+          unless ( $verified->{database_id} eq $identity ) {
+            die "Backup identity mismatch\n";
+          }
+        }
+        1;
+      };
+      unless ( $safe ) {
+        die $errors->failure( 'backup_failed',
+           "Early rotation refused: existing backups could not be verified\n" );
+      }
+      my @current = lstat $oldest;
+      unless (    @current
+               && -f _
+               && $current[3] == 1
+               && $original[0] == $current[0]
+               && $original[1] == $current[1]
+               && unlink( $oldest ) )
+      {
+        die $errors->failure( 'backup_failed',
+                              "Cannot safely retire oldest backup\n" );
+      }
+      $retired_early = 1;
+      my $message =
+"Early backup rotation: retired $oldest before replacement due to low space.\n";
+      $errors->report(
+                       condition => 'backup_space_low',
+                       operation => 'early rotation',
+                       severity  => 'WARNING',
+                       message   => $message );
+      warn $message;
+
+      # Snapshots or concurrent writes can prevent the expected space gain.
+      # Reuse the normal gate exactly once. Never try another retirement.
+      $status = $self->_storage_status( $dbh );
+    }
+  }
+  if ( $status->{level} eq 'blocked' ) {
+    my $needed = ceil(
+        ( $status->{execution_bytes} - $status->{available_bytes} ) / 1048576 );
+    die $errors->failure(
+      'backup_space_low',
+"Not enough space for the next backup; free at least $needed MiB on the backup volume.\n"
+    );
+  }
+  $self->_check_next_backup( $dbh, $status );
   my $stage = File::Temp->new( DIR => $directory );
   $dbh->sqlite_backup_to_file( $stage->filename );
-  my $copy   = _connect( $stage->filename, SQLITE_OPEN_READONLY );
-  my $status = $self->_validate( $copy, 1 );
+  my $copy     = _connect( $stage->filename, SQLITE_OPEN_READONLY );
+  my $verified = $self->_validate( $copy, 1 );
   $copy->disconnect;
-  my $path = $stage->filename . '.db';
+  my ( $seconds, $micros ) = gettimeofday();
+  my $stamp = strftime( '%Y%m%d-%H%M%S', gmtime $seconds );
+  my $path  = sprintf( '%s/hbclient-%s-%06d.db', $directory, $stamp, $micros );
+
   unless ( link( $stage->filename, $path ) ) {
-    die $self->{errors}
-        ->failure( 'backup_failed', "Cannot publish backup: $!" );
+    die $errors->failure( 'backup_failed', "Cannot publish backup: $!" );
   }
+
+  # Only previously observed snapshots may be retired. Leave the new
+  # snapshot intact even if the clock moved backwards or cleanup fails.
+  my @previous = @{$status->{backups}};
+  if ( !$retired_early && @previous >= $self->{retain} ) {
+    my $oldest = shift @previous;
+    my $safe   = eval {
+      my $candidate = _connect( $oldest, SQLITE_OPEN_READONLY );
+      my $old       = $self->_validate( $candidate, 1 );
+      $candidate->disconnect;
+      $old->{database_id} eq $verified->{database_id};
+    };
+    unless ( $safe && !-l $oldest && unlink( $oldest ) ) {
+      my $message = "Backup saved but could not safely retire $oldest\n";
+      $errors->report(
+                       condition => 'backup_failed',
+                       severity  => 'WARNING',
+                       operation => 'backup retention',
+                       message   => $message );
+      warn $message;
+    }
+  }
+  $self->_check_next_backup( $dbh );
   return $path;
 }
 
