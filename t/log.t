@@ -21,7 +21,7 @@ require HBClient::Errors;
 my $errors   = HBClient::Errors->new( root => $root );
 my $expected = grep { !ref( $_ ) && -f "$_/HBClient/DEV/Diagnostics.pm" } @INC;
 my $result   = $errors->report( message => 'first diagnosis' );
-ok $result->{handled}, 'diagnostic succeeds';
+ok $result->{logged} && !$result->{handled}, 'diagnostic succeeds';
 open my $diagnostics, '<:raw', "$root/DEV/errors.log" or die $!;
 my $report = decode_json( scalar <$diagnostics> );
 is $report->{event_id}, $result->{event_id}, 'same identity across logs';
@@ -37,7 +37,8 @@ if ( $expected ) {
   no warnings 'redefine';
   local *HBClient::DEV::Diagnostics::environment = sub { die "unavailable" };
   my $fallback = $errors->report( message => 'second diagnosis' );
-  ok $fallback->{handled}, 'provider failure preserves core diagnostic';
+  ok $fallback->{logged} && !$fallback->{handled},
+      'provider failure preserves core diagnostic';
   my $second = decode_json( scalar <$diagnostics> );
   is $second->{environment}{dev_enrichment}, 'unavailable',
       'enrichment failure marked';

@@ -5,8 +5,7 @@ use feature       qw(signatures);
 use HBClient::Log qw();
 use POSIX         ();
 
-# A known condition may need only an audit entry. Unclassified exceptions
-# and broken handlers always go to developer diagnostics.
+# Codes identify conditions. Only a specific handler can confirm resolution.
 my %codes = (
               database_already_open => 1001,
               database_closed       => 1002,
@@ -66,7 +65,7 @@ sub diagnose ( $self, $event ) {
         POSIX::strftime( '%Y-%m-%dT%H:%M:%SZ', gmtime $event->{timestamp} ),
     todo => $event->{handler_error}
     ? 'Repair specific handler'
-    : 'Investigate missing handler or fix origin',
+    : 'Investigate unresolved variant or fix origin',
     environment => {
       pid    => $$,
       perl   => "$^V",
@@ -115,8 +114,9 @@ sub report ( $self, %args ) {
   {
     $scope = 'SERVICE';
   }
-  my $known = exists $codes{$condition} || exists $self->{handlers}{$condition};
-  my $id    = HBClient::Log::event_id();
+  my $handler = $self->{handlers}{$condition};
+  my $variant = HBClient::Log::clean( $args{variant} // '' );
+  my $id      = HBClient::Log::event_id();
   my $event = {
                format    => 'hbc.error.v1',
                event_id  => $id,
@@ -129,68 +129,84 @@ sub report ( $self, %args ) {
                source    => HBClient::Log::clean( $args{source} // $source ),
                line      => $args{line} // $line,
                context   => HBClient::Log::context( %args ),
-               dispatch  => $known ? 'specific' : 'generic',
-               handler   => $known ? $condition : 'diagnose'};
+               variant   => $variant,
+               dispatch  => $handler ? 'specific' : 'generic',
+               handler   => $handler ? $condition : 'diagnose'};
   my $signature = join ' | ', $condition, $event->{context}{operation} // '',
       $event->{source}, $event->{line};
-  unless ( $known ) {
-    my $detail = $message;
-    $detail =~ s/\b\d+\b/#/g;
-    $signature .= " | $detail";
-  }
+
+  # Keep distinct variants visible even when reported from one call site.
+  my $detail = $message;
+  $detail =~ s/\b\d+\b/#/g;
+  $signature .= " | " . ( length( $variant ) ? $variant : $detail );
   $event->{signature} = $signature;
   if ( $args{preview} ) { return {%$event, logged => 0, handled => 0}; }
 
   my $logged = $self->{log}
       ->write_record( 'logs/errors.log', $event, label => 'primary' );
-  my $decision;
-  if ( $known ) {
-    my $handler = $self->{handlers}{$condition};
+  $event->{handled} = 0;
+  if ( $handler ) {
+    $event->{specific_handler} = $condition;
     my $success = eval {
-      $decision =
-            $handler
-          ? $handler->( {%$event, context => {%{$event->{context}}}} )
-          : {action => 'record_only'};
-      unless ( ref $decision eq 'HASH' && defined $decision->{action} ) {
+      my $decision = $handler->( {%$event, context => {%{$event->{context}}}} );
+      unless ( ref $decision eq 'HASH' ) {
         die "Invalid handler result\n";
+      }
+      for my $field ( qw(action findings) ) {
+        if ( defined $decision->{$field} ) {
+          $event->{$field} = HBClient::Log::clean( $decision->{$field} );
+        }
+      }
+
+      # An action, even a successful one, need not resolve this variant.
+      my $resolved = $decision->{handled};
+      if ( defined $resolved && !ref $resolved && $resolved eq '1' ) {
+        $event->{handled} = 1;
       }
       1;
     };
     unless ( $success ) {
       $event->{handler_error}  = HBClient::Log::clean( "$@" );
       $event->{failed_handler} = $condition;
-      $event->{dispatch}       = 'generic';
-      $event->{handler}        = 'diagnose';
-      $decision                = undef;
+      $event->{handled}        = 0;
     }
   }
-  my $handled = 1;
-  unless ( $decision ) {
 
-    $handled =
+  # Generic processing only logs and tallies. Preserve the specific action.
+  my $recorded = 1;
+  unless ( $event->{handled} ) {
+    $event->{dispatch} = 'generic';
+    $event->{handler}  = 'diagnose';
+    if ( $event->{failed_handler} ) {
+      $signature .= ' | handler failure';
+      $event->{signature} = $signature;
+    }
+    $recorded =
         $self->{log}->write_record(
                'DEV/errors.log', $event,
                label   => 'diagnostic',
                sample  => $signature,
                prepare => sub ( $record ) { return $self->diagnose( $record ); }
         );
-    $decision = {action => 'record_only'};
+
   }
-  $event->{handler_status} = $handled ? 'completed' : 'failed';
+  $event->{handler_status} =
+      $event->{handled}
+      ? 'completed'
+      : ( $event->{failed_handler} ? 'failed' : 'unresolved' );
   my $outcome = {
     format    => 'hbc.handler.v1',
     timestamp => time,
-    action    => HBClient::Log::clean( $decision->{action} ),
+
     map { $_ => $event->{$_} }
-        qw(event_id handler dispatch handler_status failed_handler handler_error count)
+        qw(event_id handled specific_handler variant action findings handler dispatch handler_status failed_handler handler_error count)
   };
   my $finished = $self->{log}
       ->write_record( 'logs/errors.log', $outcome, label => 'handler outcome' );
   return {
-          %$event,
-          action  => $outcome->{action},
-          handled => $handled             ? 1 : 0,
-          logged  => $logged && $finished ? 1 : 0};
+    %$event,
+
+    logged => $logged && $recorded && $finished ? 1 : 0};
 }
 
 # The outer operation reports once, including failures in nested backups.

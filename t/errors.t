@@ -31,7 +31,8 @@ is $primary[0]{event_id}, $primary[1]{event_id},  'linked outcome';
 is $primary[0]{code},     1003,                   'stable code';
 is $primary[0]{context}{operation}, 'initialize', 'operation context';
 like $primary[0]{source}, qr/DB.pm/, 'source captured';
-ok !-e "$root/DEV/errors.log", 'expected failures stay out of DEV';
+ok -s "$root/DEV/errors.log",
+    "registered condition without a handler reaches DEV";
 my $preview = $errors->report( preview => 1, message => 'unexpected' );
 ok !$preview->{logged} && !$preview->{handled}, 'preview has no side effects';
 my $response = $errors->report(
@@ -48,9 +49,9 @@ my $fallback = $errors->report(
                                 cause     => 'password=SECRET' );
 is $fallback->{dispatch}, 'generic', 'handler failure routed to DEV';
 my @reports = records( "$root/DEV/errors.log" );
-is scalar @reports,       1,                     'one diagnostic';
-is $reports[0]{event_id}, $fallback->{event_id}, 'diagnostic linked';
-ok @{$reports[0]{stack}}, 'call stack';
+is scalar @reports,        3, 'missing, partial and failed handlers recorded';
+is $reports[-1]{event_id}, $fallback->{event_id}, 'diagnostic linked';
+ok @{$reports[-1]{stack}}, 'call stack';
 unlike encode_json( [ @reports, records( "$root/logs/errors.log" ) ] ),
     qr/SECRET/, 'secrets removed';
 
@@ -58,7 +59,7 @@ for ( 1 .. 100 ) {
   $errors->report( message => 'unknown fault', operation => 'test' );
 }
 @reports = records( "$root/DEV/errors.log" );
-is scalar @reports,           3,  'first and hundredth occurrences sampled';
+is scalar @reports,           5,  'first and hundredth occurrences sampled';
 is $reports[-1]{occurrences}, 99, 'counts exclude previous sample';
 SKIP: {
   skip "Developer viewer excluded from release", 1
@@ -118,10 +119,11 @@ my $separate = HBClient::Errors->new( root => $other );
 $separate->report( condition => 'database_closed', message => 'isolated' );
 my @isolated = records( "$other/logs/errors.log" );
 is scalar @isolated, 2, 'separate profile has independent log';
-ok !-e "$other/DEV/errors.log", 'no inherited diagnostic context';
+my @other_reports = records( "$other/DEV/errors.log" );
+is scalar @other_reports, 1, "only own diagnostic";
 my $backup_db = HBClient::DB->new( root => $other );
 $backup_db->initialize( create => 1 );
-mkdir "$other/DEV";
+
 open my $blocker, '>', "$other/backups" or die $!;
 close $blocker;
 eval { $backup_db->backup };
