@@ -47,6 +47,14 @@ Pass `volume_online => 0` when the caller knows the intended volume is offline. 
 
 Import `human_bytes` and `utc_timestamp` from HBClient::Utils for display. Sizes use binary units. Use `minimum => 1` to round space requests upward. Timestamps use UTC and whole epoch seconds.
 
+## Profile creation and restoration
+
+Before copying a database to a new profile, HBClient measures the SQLite page count times page size and requires that much available space above the configured reserve on the destination volume. Creation builds the empty schema in memory. Restoration reads a validated snapshot through a read-only connection. Neither operation retires backups to make room.
+
+HBClient verifies the staged copy and rechecks the reserve before installing it by hard link. The final check does not charge for the same pages twice. Insufficient space (profile_space_low) or unavailable measurements (profile_probe_failed) abort installation and discard the temporary copy. Retry initialization when capacity is available. Existing profiles can still open under low space. The next backup forecast remains advisory.
+
+These measurements cannot reserve space against concurrent allocation or predict temporary growth during schema upgrades.
+
 ## Backup storage
 
 Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.

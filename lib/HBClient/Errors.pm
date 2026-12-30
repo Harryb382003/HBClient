@@ -7,6 +7,8 @@ use HBClient::Utils qw(utc_timestamp);
 
 # Codes identify conditions. Only a specific handler can confirm resolution.
 my %codes = (
+              profile_space_low              => 1031,
+              profile_probe_failed           => 1032,
               invalid_batch_record           => 1030,
               external_database_modification => 1027,
               checksum_failed                => 1028,

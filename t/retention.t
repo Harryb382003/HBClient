@@ -78,15 +78,21 @@ $db->initialize;
 like $warnings, qr/Not enough space for the next backup/,
     'startup warns before next backup';
 $db->close;
-my $calls   = 0;
-my $profile = tempdir( CLEANUP => 1 );
+my $backup_probes = 0;
+my $profile       = tempdir( CLEANUP => 1 );
 my $custom = HBClient::DB->new(
-      root             => $profile,
-      retain           => 1,
-      space_multiplier => 2,
-      reserve_percent  => 5,
-      space_probe => sub { return ( 100000000, ++$calls <= 2 ? 100000000 : 0 ) }
-);
+  root             => $profile,
+  retain           => 1,
+  space_multiplier => 2,
+  reserve_percent  => 5,
+  space_probe      => sub ( $path ) {
+
+    # Only the second measurement in the backup directory simulates low space.
+    if ( $path eq "$profile/backups" && ++$backup_probes > 1 ) {
+      return ( 100000000, 0 );
+    }
+    return ( 100000000, 100000000 );
+  } );
 $custom->initialize( create => 1 );
 $warnings = '';
 $custom->backup;

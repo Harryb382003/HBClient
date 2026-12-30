@@ -557,6 +557,38 @@ sub _checksum ( $self, $path ) {
   return $digest;
 }
 
+# Logical size includes committed pages that may still be in the WAL.
+sub _database_bytes ( $dbh ) {
+  my ( $pages )     = $dbh->selectrow_array( 'PRAGMA page_count' );
+  my ( $page_size ) = $dbh->selectrow_array( 'PRAGMA page_size' );
+  return $pages * $page_size;
+}
+
+sub _require_profile_space ( $self, $operation, $required ) {
+  my $assessment =
+      $self->{storage}->assess( path => $self->{root}, required => $required );
+  if ( $assessment->{allowed} ) { return; }
+  if ( $assessment->{disposition} eq 'INSUFFICIENT_SPACE' ) {
+    my $needed = human_bytes( $assessment->{shortfall_bytes}, minimum => 1 );
+    die $self->{errors}->failure(
+      'profile_space_low',
+"Not enough space for database $operation. Please free at least $needed on the profile volume.\n"
+    );
+  }
+  die $self->{errors}->failure(
+    'profile_probe_failed',
+"Cannot determine available space for database $operation ($assessment->{disposition}).\n"
+  );
+}
+
+# Publish by hard link, so the verified stage is the only full copy needed.
+sub _stage_profile ( $self, $source, $operation ) {
+  $self->_require_profile_space( $operation, _database_bytes( $source ) );
+  my $stage = File::Temp->new( DIR => $self->{root} );
+  $source->sqlite_backup_to_file( $stage->filename );
+  return $stage;
+}
+
 sub initialize ( $self, %options ) {
   return $self->{errors}->guard(
     defined $options{restore} ? 'restore' : 'initialize',
@@ -697,18 +729,21 @@ sub initialize ( $self, %options ) {
                                           "Stranded SQLite file $suffix\n" );
           }
         }
-        $stage = File::Temp->new( DIR => $self->{root} );
-        $dbh   = _connect( $stage->filename,
-                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE );
-        if ( defined $restore ) {
+        if ( $creating ) {
+
+ # Build the empty schema once. Measure its actual pages before allocating disk.
+          $dbh = _connect( ':memory:',
+                           SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE );
+        } else {
           unless ( -f $restore ) {
             die $self->{errors}
                 ->failure( 'backup_missing', "Missing backup\n" );
           }
           my $source = _connect( $restore, SQLITE_OPEN_READONLY );
           $self->_validate( $source, 1 );
-          $dbh->sqlite_backup_from_file( $restore );
+          $stage = $self->_stage_profile( $source, 'restoration' );
           $source->disconnect;
+          $dbh = _connect( $stage->filename, SQLITE_OPEN_READWRITE );
         }
       } elsif ( $read_only ) {
         $dbh = _connect( $path, SQLITE_OPEN_READONLY );
@@ -718,31 +753,29 @@ sub initialize ( $self, %options ) {
       }
       local $self->{staging} = $fresh;
       local $self->{working} = $dbh;
-      unless ( $read_only ) {
-        my @file = lstat( $fresh ? $stage->filename : $path );
+      unless ( $read_only || $fresh ) {
+        my @file = lstat $path;
         $self->{identity} = "$file[0]:$file[1]";
         ( $self->{data_version} ) =
             $dbh->selectrow_array( 'PRAGMA main.data_version' );
-        unless ( $fresh ) {
-          if ( defined $expected ) {
+        if ( defined $expected ) {
 
-            # SQLite has already opened the database and recovered hot journals.
-            # An inert rollback journal may legitimately survive a crash.
-            if ( -s "$path-wal"
-                 || $self->_checksum( $path ) ne $expected )
-            {
-              $self->_external_change(
+          # SQLite has already opened the database and recovered hot journals.
+          # An inert rollback journal may legitimately survive a crash.
+          if ( -s "$path-wal"
+               || $self->_checksum( $path ) ne $expected )
+          {
+            $self->_external_change(
                        'shutdown checksum mismatch or pending SQLite journal' );
-            }
-          } else {
-            $self->{errors}->report(
+          }
+        } else {
+          $self->{errors}->report(
                  condition => 'shutdown_unverified',
                  severity  => 'WARNING',
                  operation => 'initialize',
                  message   =>
                      "Missing shutdown checksum. Running full integrity check\n"
-            );
-          }
+          );
         }
       }
       my $version = 0;
@@ -795,7 +828,20 @@ sub initialize ( $self, %options ) {
           } );
       }
       if ( $fresh ) {
+        if ( $creating ) {
+          $stage = $self->_stage_profile( $dbh, 'creation' );
+          $dbh->disconnect;
+          $dbh = _connect( $stage->filename, SQLITE_OPEN_READONLY );
+          $self->_validate( $dbh, 1 );
+        }
         $dbh->disconnect;
+
+    # Other writers or filesystem allocation overhead may have used the reserve.
+    # The stage already occupies disk space. Do not charge for its pages twice.
+        $self->_require_profile_space( $creating ? 'creation' : 'restoration',
+                                       0 );
+        my @file = lstat $stage->filename;
+        $self->{identity} = "$file[0]:$file[1]";
         unless ( link( $stage->filename, $path ) ) {
           die $self->{errors}
               ->failure( 'database_io', "Cannot install database: $!" );
@@ -888,13 +934,10 @@ sub _backup_status ( $self, $dbh ) {
   # Use the destination filesystem even when backups are on another mount.
   my $target = -d $directory ? $directory : $self->{root};
 
-  # SQLite page count includes committed pages even before a WAL checkpoint.
-  my ( $pages )     = $dbh->selectrow_array( 'PRAGMA page_count' );
-  my ( $page_size ) = $dbh->selectrow_array( 'PRAGMA page_size' );
-  my $current       = $pages * $page_size;
-  my $count         = scalar @snapshots;
-  my $sample_count  = min( $count, $self->{retain} );
-  my $total         = 0;
+  my $current      = _database_bytes( $dbh );
+  my $count        = scalar @snapshots;
+  my $sample_count = min( $count, $self->{retain} );
+  my $total        = 0;
   for my $offset ( 1 .. $sample_count ) {
     $total += -s $snapshots[ -$offset ];
   }
