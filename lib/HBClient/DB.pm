@@ -3,6 +3,7 @@ use v5.40;
 use common::sense;
 use feature qw(signatures);
 use DBI;
+use JSON::PP ();
 use Errno    qw(ENOENT);
 use Storable ();
 use HBClient::Errors;
@@ -583,7 +584,7 @@ sub check_external_changes ( $self ) {
     } );
 }
 
-sub _checksum ( $self, $path ) {
+sub _checksum ( $self, $path, $snapshot = 0 ) {
   my $input;
   unless ( sysopen( $input, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
            && -f $input )
@@ -597,8 +598,12 @@ sub _checksum ( $self, $path ) {
   unless (    @after
            && -f _
            && "@before[0,1,7,9,10]" eq "@after[0,1,7,9,10]"
-           && "$after[0]:$after[1]" eq $self->{identity} )
+           && ( $snapshot || "$after[0]:$after[1]" eq $self->{identity} ) )
   {
+    if ( $snapshot ) {
+      die $self->{errors}
+          ->failure( 'checksum_failed', "Backup changed during checksum\n" );
+    }
     $self->_external_change( 'database changed during checksum' );
   }
   return $digest;
@@ -636,15 +641,179 @@ sub _stage_profile ( $self, $source, $operation ) {
   return $stage;
 }
 
+sub db_create ( $self ) {
+  return $self->initialize( create => 1 );
+}
+
+sub db_restore ( $self, $path, %options ) {
+  if ( grep { $_ ne 'expected_id' } keys %options ) {
+    return $self->{errors}->guard(
+      'restore',
+      sub {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Unknown restore option\n" );
+      } );
+  }
+  unless ( defined $path && !ref $path && length $path ) {
+    return $self->{errors}->guard(
+      'restore',
+      sub {
+        die $self->{errors}
+            ->failure( 'backup_missing', "Missing backup path\n" );
+      } );
+  }
+  return
+      $self->initialize( restore     => $path,
+                         expected_id => $options{expected_id} );
+}
+
+# A requested rebuild is distinct from ordinary startup. Only this entry
+# point may fall back to a new identity after exhausting the inventory.
+sub db_rebuild ( $self, %options ) {
+  my $result = eval { $self->initialize( %options, rebuild => 1 ) };
+  if ( $result ) { return $result; }
+  my $message = "$@";
+  return {disposition => 'FAILED', message => $message};
+}
+
+# Sidecars are bounded regular files. Missing metadata is allowed only
+# for explicit restores. Never repair a mismatch by rewriting its digest.
+sub _snapshot_metadata ( $self, $path ) {
+  my $errors = $self->{errors};
+  my $metadata;
+  for my $suffix ( qw(.json .sha256) ) {
+    my $sidecar = "$path$suffix";
+    my $text;
+    my @file = lstat $sidecar;
+    if ( !@file && $!{ENOENT} ) { next; }
+    my $input;
+    unless (    @file
+             && -f _
+             && $file[7] > 0
+             && $file[7] <= 16384
+             && sysopen( $input, $sidecar, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
+             && -f $input
+             && read( $input, $text, 16385 ) == $file[7] )
+    {
+      die $errors->failure( 'checksum_failed', "Unreadable backup metadata\n" );
+    }
+    if ( $suffix eq '.json' ) {
+      $metadata = eval { JSON::PP::decode_json( $text ) };
+      unless (    ref $metadata eq 'HASH'
+               && ( $metadata->{format}         // '' ) eq 'hbclient.backup.v1'
+               && ( $metadata->{backup_id}      // '' ) =~ /\A[0-9a-f]{32}\z/
+               && ( $metadata->{database_id}    // '' ) =~ /\A[0-9a-f]{32}\z/
+               && ( $metadata->{sha256}         // '' ) =~ /\A[0-9a-f]{64}\z/
+               && ( $metadata->{size_bytes}     // '' ) =~ /\A[1-9][0-9]*\z/
+               && ( $metadata->{schema_version} // '' ) =~ /\A[1-9][0-9]*\z/ )
+      {
+        die $errors->failure( 'checksum_failed', "Invalid backup metadata\n" );
+      }
+    } else {
+      unless ( $text =~ /\A([0-9a-f]{64})\n?\z/ && !defined $metadata ) {
+        die $errors->failure( 'checksum_failed',
+                              "Invalid or conflicting backup checksums\n" );
+      }
+      $metadata = {sha256 => $1};
+    }
+  }
+  return $metadata;
+}
+
+sub _open_snapshot ( $self, $path, $metadata, $expected_id ) {
+  my $errors = $self->{errors};
+  unless ( -f $path && !-l $path ) {
+    die $errors->failure( 'backup_missing',
+                          "Missing backup or unsafe source\n" );
+  }
+  if ( -s "$path-wal" || -s "$path-journal" ) {
+    die $errors->failure( 'backup_failed',
+        "A standalone snapshot is required. Close the source writer first.\n" );
+  }
+  if ( $metadata ) {
+    if (    defined $expected_id
+         && defined $metadata->{database_id}
+         && $metadata->{database_id} ne $expected_id )
+    {
+      die $errors->failure( 'identity_mismatch',
+                            "Unexpected backup identity\n" );
+    }
+    my $actual = $self->_checksum( $path, 1 );
+    if ( $metadata->{sha256} ne $actual ) {
+      die $errors->failure( 'backup_checksum_mismatch',
+                            "Backup SHA-256 mismatch\n" );
+    }
+    if ( defined $metadata->{size_bytes}
+         && $metadata->{size_bytes} != -s $path )
+    {
+      die $errors->failure( 'checksum_failed', "Inconsistent backup size\n" );
+    }
+  } else {
+    my $message =
+"Unverified source: no backup checksum. Performing full SQLite validation.\n";
+    warn $message;
+    $errors->report(
+                     condition => 'shutdown_unverified',
+                     operation => 'restore',
+                     severity  => 'WARNING',
+                     message   => $message );
+  }
+  my $source   = _connect( $path, SQLITE_OPEN_READONLY );
+  my $verified = $self->_validate( $source, 1 );
+  if (
+       ( defined $expected_id && $verified->{database_id} ne $expected_id )
+       || (
+               defined $metadata
+            && defined $metadata->{database_id}
+            && (    $metadata->{database_id} ne $verified->{database_id}
+                 || $metadata->{schema_version} != $verified->{schema_version} )
+       ) )
+  {
+    die $errors->failure( 'identity_mismatch',
+                          "Unexpected backup identity or schema\n" );
+  }
+  return $source;
+}
+
+# Retirement and confirmed corruption use the same pair boundaries.
+sub _retire_snapshot ( $path ) {
+  for my $file ( $path, "$path.json" ) {
+    my @info = lstat $file;
+    unless ( @info && -f _ && $info[3] == 1 ) { return 0; }
+  }
+  return unlink( $path ) && unlink( "$path.json" );
+}
+
 sub initialize ( $self, %options ) {
+  my $rebuild = $options{rebuild} // 0;
   return $self->{errors}->guard(
-    defined $options{restore} ? 'restore' : 'initialize',
+    $rebuild ? 'rebuild' : defined $options{restore} ? 'restore' : 'initialize',
     sub {
       if ( $self->{dbh} ) {
         die $self->{errors}
             ->failure( 'database_already_open', "Already open\n" );
       }
       my $read_only = $options{read_only} // 0;
+      if (
+           $rebuild
+           && ( grep { $_ !~ /\A(?:expected_id|backup_dir|rebuild)\z/ }
+                keys %options ) )
+      {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Unknown rebuild option\n" );
+      }
+      if (
+           $rebuild
+           && (
+                   $options{create}
+                || defined $options{restore}
+                || $read_only
+                || ( defined $options{expected_id}
+                     && $options{expected_id} !~ /\A[0-9a-f]{32}\z/ ) ) )
+      {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Invalid rebuild options\n" );
+      }
       unless ( $read_only =~ /\A[01]\z/ ) {
         die $self->{errors}
             ->failure( 'options_invalid', "Invalid read_only option\n" );
@@ -696,7 +865,7 @@ sub initialize ( $self, %options ) {
         die $self->{errors}
             ->failure( 'options_invalid', "Choose create or restore\n" );
       }
-      my $fresh = $creating || defined $restore;
+      my $fresh = $rebuild || $creating || defined $restore;
       if ( $fresh && -e $path ) {
         die $self->{errors}
             ->failure( 'database_exists', "Database already exists\n" );
@@ -776,20 +945,188 @@ sub initialize ( $self, %options ) {
                                           "Stranded SQLite file $suffix\n" );
           }
         }
+        my ( $source, $metadata, $rotation_lock );
+        if ( $rebuild ) {
+          my $directory = $options{backup_dir} // "$self->{root}/backups";
+          my $managed   = !defined $options{backup_dir};
+          my $deferred  = 0;
+          my @candidates;
+          my %identities;
+          my $entries;
+          if ( !opendir( $entries, $directory ) ) {
+            unless ( $managed && $!{ENOENT} && !-l $directory ) {
+              return {
+                      disposition => 'DEFERRED',
+                      message     => "Backup directory unavailable: $!"};
+            }
+          } else {
+            if ( -l $directory ) {
+              return {
+                      disposition => 'DEFERRED',
+                      message     => 'Unsafe backup directory'};
+            }
+            if ( $managed ) {
+              unless (
+                   sysopen( $rotation_lock, "$directory/.rotation.lock",
+                            O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600 )
+                   && -f $rotation_lock
+                   && flock( $rotation_lock, LOCK_EX | LOCK_NB ) )
+              {
+                return {
+                        disposition => 'DEFERRED',
+                        message     => 'Backup rotation busy'};
+              }
+            }
+            my %names;
+            local $! = 0;
+            while ( defined( my $name = readdir $entries ) ) {
+              if ( $name =~
+/\A(hbclient-[0-9]{8}-[0-9]{6}-[0-9]{6}\.db)(?:\.json|\.sha256)?\z/
+                  )
+              {
+                $names{$1} = 1;
+              }
+            }
+            if ( $! ) {
+              return {
+                      disposition => 'DEFERRED',
+                      message     => 'Backup inventory incomplete'};
+            }
+            closedir $entries;
+            for my $name ( reverse sort keys %names ) {
+              my $candidate = "$directory/$name";
+              my $info      = eval { $self->_snapshot_metadata( $candidate ) };
+              unless ( $info && $info->{database_id} ) {
+                $deferred = 1;
+                $self->{errors}->report(
+                                      condition => 'backup_failed',
+                                      operation => 'rebuild',
+                                      message => "Incomplete backup pair: $name"
+                );
+                next;
+              }
+              $identities{$info->{database_id}} = 1;
+              push @candidates, [ $candidate, $info ];
+            }
+          }
+          unless ( defined $options{expected_id} ) {
+            if ( keys( %identities ) > 1 ) {
+              return {
+                 disposition => 'DEFERRED',
+                 message => 'Multiple database identities. Specify expected_id.'
+              };
+            }
+          }
+          for my $entry ( @candidates ) {
+            my ( $candidate, $info ) = @$entry;
+            if ( defined $options{expected_id}
+                 && $info->{database_id} ne $options{expected_id} )
+            {
+              next;
+            }
+            my @before = lstat $candidate;
+            $source = eval {
+              $self->_open_snapshot( $candidate, $info, $options{expected_id} );
+            };
+            if ( $source ) {
+              $restore  = $candidate;
+              $metadata = $info;
+              last;
+            }
+            my $failure = $@;
+            my $condition =
+                ref $failure eq 'HASH'
+                ? $failure->{condition}
+                : 'backup_failed';
+            if ( !ref $failure
+                && $failure =~
+                /(?:database disk image is malformed|file is not a database)/i )
+            {
+              $condition = 'integrity_failed';
+            }
+            my $corrupt =
+                   $condition eq 'backup_checksum_mismatch'
+                || $condition eq 'integrity_failed'
+                || $condition eq 'foreign_key_failed';
+            $self->{errors}->report(
+                                    condition => $condition,
+                                    operation => 'rebuild',
+                                    message   => "Backup rejected: "
+                                        . File::Basename::basename( $candidate )
+            );
+            unless ( $corrupt ) {
+              $deferred = 1;
+              next;
+            }
+
+            # A nominated external directory is always read-only. Only remove a
+            # managed pair if both files still match the observed incident.
+            if ( $managed ) {
+              my $stable = eval {
+                my $again = $self->_snapshot_metadata( $candidate );
+                my @now   = lstat $candidate;
+                @now
+                    && -f _
+                    && "@before[0,1,7,9,10]" eq "@now[0,1,7,9,10]"
+                    && $again->{backup_id} eq $info->{backup_id}
+                    && $again->{sha256} eq $info->{sha256}
+                    && !-s "$candidate-wal"
+                    && !-s "$candidate-journal"
+                    && ( $condition ne 'backup_checksum_mismatch'
+                      || $self->_checksum( $candidate, 1 ) ne $info->{sha256} );
+              };
+              if ( $stable && _retire_snapshot( $candidate ) ) {
+                $self->{errors}->report(
+                                   condition => $condition,
+                                   severity  => 'NOTICE',
+                                   operation => 'rebuild purge',
+                                   message => "Removed confirmed corrupt pair: "
+                                       . File::Basename::basename( $candidate )
+                );
+              } else {
+                $deferred = 1;
+                $self->{errors}->report(
+                          condition => 'backup_failed',
+                          operation => 'rebuild',
+                          message => "Cannot safely retire rejected backup pair"
+                );
+              }
+            }
+          }
+          unless ( $source ) {
+            if (
+                 $deferred
+                 || (    keys( %identities )
+                      && defined $options{expected_id}
+                      && !$identities{$options{expected_id}} ) )
+            {
+              return {
+                    disposition => 'DEFERRED',
+                    message => 'Recovery candidates unavailable or unverifiable'
+              };
+            }
+            $creating = 1;
+          }
+        } elsif ( defined $restore ) {
+          $metadata = $self->_snapshot_metadata( $restore );
+          $source =
+              $self->_open_snapshot( $restore, $metadata,
+                                     $options{expected_id} );
+        }
         if ( $creating ) {
 
  # Build the empty schema once. Measure its actual pages before allocating disk.
           $dbh = _connect( ':memory:',
                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE );
         } else {
-          unless ( -f $restore ) {
-            die $self->{errors}
-                ->failure( 'backup_missing', "Missing backup\n" );
-          }
-          my $source = _connect( $restore, SQLITE_OPEN_READONLY );
-          $self->_validate( $source, 1 );
           $stage = $self->_stage_profile( $source, 'restoration' );
           $source->disconnect;
+          if (    $metadata
+               && $self->_checksum( $restore, 1 ) ne $metadata->{sha256} )
+          {
+            die $self->{errors}->failure( 'checksum_failed',
+                                        "Backup changed during restoration\n" );
+          }
           $dbh = _connect( $stage->filename, SQLITE_OPEN_READWRITE );
         }
       } elsif ( $read_only ) {
@@ -935,6 +1272,12 @@ sub initialize ( $self, %options ) {
       $self->{application_lock} = $application_lock;
       $self->{dbh}              = $dbh;
       $self->{owner_pid}        = $$;
+      if ( $rebuild ) {
+        return {
+                %$status,
+                disposition => $creating ? 'CREATED' : 'RESTORED',
+                source      => $restore};
+      }
       return $status;
     } );
 }
@@ -1144,6 +1487,13 @@ sub _backup_status ( $self, $dbh ) {
 
       # Never count or retire a different profile's database.
       my $owned = eval {
+        my $metadata = $self->_snapshot_metadata( $path );
+        unless (    $metadata
+                 && $metadata->{backup_id}
+                 && $metadata->{database_id} eq $identity )
+        {
+          die "Not a managed backup pair\n";
+        }
         my $copy = _connect( $path, SQLITE_OPEN_READONLY );
         my ( $id ) =
             $copy->selectrow_array( 'SELECT database_id FROM database_info' );
@@ -1280,12 +1630,13 @@ sub _backup_snapshot ( $self ) {
           unless ( @metadata && -f _ && $metadata[3] == 1 ) {
             die "Unsafe backup file\n";
           }
-          my $candidate = _connect( $snapshot, SQLITE_OPEN_READONLY );
-          my $verified  = $self->_validate( $candidate, 1 );
-          $candidate->disconnect;
-          unless ( $verified->{database_id} eq $identity ) {
-            die "Backup identity mismatch\n";
+          my $metadata = $self->_snapshot_metadata( $snapshot );
+          unless ( $metadata && $metadata->{backup_id} ) {
+            die "Missing managed metadata\n";
           }
+          my $candidate =
+              $self->_open_snapshot( $snapshot, $metadata, $identity );
+          $candidate->disconnect;
         }
         1;
       };
@@ -1300,7 +1651,7 @@ sub _backup_snapshot ( $self ) {
                && $current[3] == 1
                && $original[0] == $current[0]
                && $original[1] == $current[1]
-               && unlink( $oldest ) )
+               && _retire_snapshot( $oldest ) )
       {
         die $errors->failure( 'backup_failed',
                               "Cannot safely retire oldest backup\n" );
@@ -1338,9 +1689,34 @@ sub _backup_snapshot ( $self ) {
   my $stamp = strftime( '%Y%m%d-%H%M%S', gmtime $seconds );
   my $path  = sprintf( '%s/hbclient-%s-%06d.db', $directory, $stamp, $micros );
 
+  my ( $backup_id ) =
+      $dbh->selectrow_array( 'SELECT lower(hex(randomblob(16)))' );
+  my $manifest = JSON::PP::encode_json(
+                              {
+                               %$verified,
+                               format     => 'hbclient.backup.v1',
+                               backup_id  => $backup_id,
+                               created    => $seconds,
+                               size_bytes => scalar( -s $stage->filename ),
+                               sha256 => $self->_checksum( $stage->filename, 1 )
+                              } );
+  my $companion = File::Temp->new( DIR => $directory );
+
+  unless ( print {$companion} $manifest and $companion->close ) {
+    die $errors->failure( 'backup_failed', "Cannot write backup metadata: $!" );
+  }
   $self->_check_external( $dbh );
+
+  # Publish metadata first under the rotation lock. An interrupted pair
+  # remains detectable rather than being mistaken for a legacy snapshot.
+  unless ( link( $companion->filename, "$path.json" ) ) {
+    die $errors->failure( 'backup_failed',
+                          "Cannot publish backup metadata: $!" );
+  }
   unless ( link( $stage->filename, $path ) ) {
-    die $errors->failure( 'backup_failed', "Cannot publish backup: $!" );
+    my $failure = "$!";
+    unlink "$path.json";
+    die $errors->failure( 'backup_failed', "Cannot publish backup: $failure" );
   }
 
   # Only previously observed snapshots may be retired. Leave the new
@@ -1349,13 +1725,17 @@ sub _backup_snapshot ( $self ) {
   if ( !$retired_early && @previous >= $self->{retain} ) {
     my $oldest = shift @previous;
     my $safe   = eval {
-      my $candidate = _connect( $oldest, SQLITE_OPEN_READONLY );
-      my $old       = $self->_validate( $candidate, 1 );
+      my $metadata = $self->_snapshot_metadata( $oldest );
+      unless ( $metadata && $metadata->{backup_id} ) {
+        die "Missing managed metadata\n";
+      }
+      my $candidate =
+          $self->_open_snapshot( $oldest, $metadata, $verified->{database_id} );
       $candidate->disconnect;
-      $old->{database_id} eq $verified->{database_id};
+      1;
     };
     $self->_check_external( $dbh );
-    unless ( $safe && !-l $oldest && unlink( $oldest ) ) {
+    unless ( $safe && !-l $oldest && _retire_snapshot( $oldest ) ) {
       my $message = "Backup saved but could not safely retire $oldest\n";
       $errors->report(
                        condition => 'backup_failed',

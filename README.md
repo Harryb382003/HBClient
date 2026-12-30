@@ -20,6 +20,28 @@ Initialization and verification return database_id and schema_version. Failures 
 
 Append numbered SQL files under share/migrations. Keep applied files immutable. The engine owns transaction control. Migration SQL must not commit or roll back independently.
 
+## Creation and recovery
+
+Use a closed DB object with a new destination profile. These methods never overwrite an existing database, bypass a review marker or remove a stranded journal. Keep the damaged profile intact and verify the new one before switching the application to it.
+
+- `$db->db_create()` builds an empty database from the distributed migrations and generates a fresh database_id.
+- `$db->db_restore($path, expected_id => $id)` uses only the selected standalone snapshot. The expected ID is optional. Creation and explicit restoration open the writer and return database_id and schema_version on success. Failures raise exceptions. There is no automatic fallback for a nominated path.
+- `$db->db_rebuild(expected_id => $id, backup_dir => $directory)` searches timestamped backup pairs newest first. Both arguments are optional. Pass the known database_id when possible. Multiple lineages require an explicit identity. Supplying backup_dir keeps that directory read-only, even when files fail verification.
+
+An explicit rebuild returns a disposition. RESTORED includes the selected source and retains its database_id. CREATED means a fresh identity and empty schema after an empty or conclusively exhausted inventory. Both leave a verified writer open. DEFERRED means recovery remains unresolved, such as a busy or unavailable backup directory, ambiguous identity or unverified candidates with no usable alternative. FAILED carries the operation error, including insufficient destination space. Neither condition authorizes a fresh installation. The caller handles client reconciliation and repopulation.
+
+The default inventory is the destination profile's backups/ directory. An absent default directory counts as an empty inventory. Supply backup_dir explicitly for an expected external location so an absent mount defers recovery. Only a rebuild of the default managed inventory may purge confirmed corrupt pairs. It logs the rejected candidate and checks for file changes before retirement. A failed read, missing checksum, incompatible migration or identity mismatch does not authorize deletion. Ordinary startup never triggers a rebuild.
+
+### Planned CLI option
+
+`hbclient --from_db /path/to/our_db.db` is planned. No CLI switch is installed yet. It will call db_restore with an independent destination profile. Close the source writer and checkpoint outstanding WAL data first. A missing, damaged or mismatched nominated source stops the operation. It never selects another backup or creates a blank database.
+
+### Snapshot verification
+
+New backups use an adjacent .db.json manifest with a unique backup_id, original database_id, schema_version, creation epoch, byte size and SHA-256. Keep both files together. The digest detects accidental changes and cannot authenticate a pair if someone replaces both files. Backup status inventories managed pairs by identity. Recovery verifies checksums and SQLite integrity before trusting a candidate. Early rotation also verifies the surviving pairs. Normal and early retirement remove both members.
+
+Explicit restoration also accepts a .db.sha256 file containing a lowercase SHA-256 digest with an optional final newline. Conflicting or malformed companions are refused. A legacy database without either companion requires a warning and full SQLite validation. Legacy files are excluded from automatic rotation and cannot be silently adopted by a rebuild. The existing clean-shutdown hbclient.db.sha256 remains separate from managed backup metadata.
+
 ## Error handling
 
 Each DB object creates a profile-specific HBClient::Errors instance or accepts one via `errors => $errors`. Public DB operations log a failure once and raise the original message. A failed rollback gets a separate critical event with the primary cause. Before a valid profile exists, errors go to STDERR.
