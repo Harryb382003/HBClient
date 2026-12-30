@@ -53,7 +53,13 @@ Before copying a database to a new profile, HBClient measures the SQLite page co
 
 HBClient verifies the staged copy and rechecks the reserve before installing it by hard link. The final check does not charge for the same pages twice. Insufficient space (profile_space_low) or unavailable measurements (profile_probe_failed) abort installation and discard the temporary copy. Retry initialization when capacity is available. Existing profiles can still open under low space. The next backup forecast remains advisory.
 
-These measurements cannot reserve space against concurrent allocation or predict temporary growth during schema upgrades.
+## Schema upgrades and verified imports
+
+For an existing database, HBClient budgets one current image for schema growth and another for journal or working space above the profile reserve. It adds one image for the safety snapshot when backups share the profile filesystem. It checks again after that snapshot and checks logical growth before committing the upgrade. Restoring an older snapshot checks migration headroom on the staged database without taking another backup. Creating a blank profile builds the schema in memory.
+
+Both verified write methods estimate each pending dataset from its serialized size plus ih, rounded up to SQLite pages. The batch allowance doubles the sum plus one page for index and journal overhead. A run checks the profile before starting, charges committed estimates against that measurement and refreshes at batch boundaries after ten commits or five seconds, before retries and when less than twice the next allowance remains. It also checks before committing the last batch, unexpectedly large growth, long attempts and batches near the reserve. A separate verified_batch call starts a new assessment.
+
+A blocked preflight leaves untouched records unattempted. If a check fails during a transaction, the current transaction rolls back and prior commits stand. Use the partial report to decide what to resume. These conservative estimates may refuse work that could fit. They cannot reserve capacity, predict arbitrary SQL expansion or guarantee free space on a separate SQLite temporary volume. Direct transaction callbacks do not automatically receive import estimates.
 
 ## Backup storage
 

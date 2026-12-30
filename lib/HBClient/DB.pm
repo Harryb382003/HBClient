@@ -255,12 +255,40 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
                                    ih        => ( $valid_ih ? $ih : undef ) );
         }
         @remaining = grep { !exists $summary->{rejected}{$_} } @remaining;
+
+        # Limit capacity probes to this run. Charge estimated allocations
+        # against the last measurement until we refresh it.
+        my ( $page_size ) = $dbh->selectrow_array( 'PRAGMA page_size' );
+        my $budget        = 0;
+        my $since_probe   = 0;
+        my $measured_at   = 0;
         while ( @remaining ) {
           @current   = splice @remaining, 0, ( $limit // scalar @remaining );
           %attempted = ();
-          ++$summary->{batches};
           my @pending = @current;
           for my $attempt ( 1, 2 ) {
+
+            # The projection is not a SQLite row. Allow at least one page
+            # per dataset, plus journal/index space and two fixed pages.
+            my $growth = 0;
+            for my $ih ( @pending ) {
+              my $bytes =
+                  length( $ih ) + length( Storable::nfreeze( $batch->{$ih} ) );
+              $growth += ceil( $bytes / $page_size ) * $page_size;
+            }
+            my $required = 2 * ( $growth + $page_size );
+            if (    $attempt == 2
+                 || $since_probe >= 10
+                 || time - $measured_at >= 5
+                 || $budget < 2 * $required )
+            {
+              $budget =
+                  $self->_require_profile_space( 'bulk import', $required );
+              $since_probe = 0;
+              $measured_at = time;
+            }
+            my $before = _database_bytes( $dbh );
+            if ( $attempt == 1 ) { ++$summary->{batches}; }
             ++$summary->{attempts};
             my %differences;
             my $result = $self->_transaction(
@@ -300,9 +328,28 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
                     $differences{$ih} = $difference;
                   }
                 }
-                return {ok => keys( %differences ) ? 0 : 1};
+                if ( keys %differences ) { return {ok => 0}; }
+
+                # A callback may expand a small input into many child rows.
+                # Recheck before commit while we can still roll back.
+                my $actual_growth = max( 0, _database_bytes( $dbh ) - $before );
+                if (    $actual_growth > $growth
+                     || $budget < 2 * $required
+                     || time - $measured_at >= 5
+                     || !@remaining )
+                {
+                  $budget =
+                      $self->_require_profile_space( 'bulk import',
+                                                     $actual_growth );
+                  $required    = max( $required, $actual_growth );
+                  $since_probe = 0;
+                  $measured_at = time;
+                }
+                return {ok => 1};
               } );
             if ( $result->{ok} ) {
+              $budget -= $required;
+              ++$since_probe;
               push @{$summary->{committed}}, @pending;
               last;
             }
@@ -567,7 +614,7 @@ sub _database_bytes ( $dbh ) {
 sub _require_profile_space ( $self, $operation, $required ) {
   my $assessment =
       $self->{storage}->assess( path => $self->{root}, required => $required );
-  if ( $assessment->{allowed} ) { return; }
+  if ( $assessment->{allowed} ) { return $assessment->{usable_bytes}; }
   if ( $assessment->{disposition} eq 'INSUFFICIENT_SPACE' ) {
     my $needed = human_bytes( $assessment->{shortfall_bytes}, minimum => 1 );
     die $self->{errors}->failure(
@@ -794,6 +841,26 @@ sub initialize ( $self, %options ) {
         die $self->{errors}->failure( 'migration_required',
                          "Read-only profile requires migration by a writer\n" );
       }
+
+      # A replacement table and rollback journal may each approach
+      # the current image size. Fresh creation runs entirely in memory.
+      my $migration_base;
+      if ( !$creating && $version < @plan && !$read_only ) {
+        $migration_base = _database_bytes( $dbh );
+        my $peak = 2 * $migration_base;
+
+        # Budget the safety copy on this filesystem only. Restores already
+        # have a source snapshot and never make a second one.
+        unless ( $fresh ) {
+          my $backups = "$self->{root}/backups";
+          if ( !-d $backups
+               || ( stat $backups )[0] == ( stat $self->{root} )[0] )
+          {
+            $peak += $migration_base;
+          }
+        }
+        $self->_require_profile_space( 'migration', $peak );
+      }
       unless ( $fresh || $read_only ) {
         $self->_check_external( $dbh );
         if ( defined $expected && !unlink( $checksum ) ) {
@@ -804,6 +871,9 @@ sub initialize ( $self, %options ) {
       if ( $version < @plan ) {
         unless ( $fresh ) {
           $self->_backup_snapshot;
+
+          # The safety snapshot may have consumed headroom on this volume.
+          $self->_require_profile_space( 'migration', 2 * $migration_base );
         }
 
         # One transaction protects the entire upgrade, including its history.
@@ -824,6 +894,10 @@ sub initialize ( $self, %options ) {
                      $migration->{checksum} );
             }
             $self->_validate( $dbh, 1 );
+            if ( defined $migration_base ) {
+              my $growth = max( 0, _database_bytes( $dbh ) - $migration_base );
+              $self->_require_profile_space( 'migration', $growth );
+            }
             return {ok => 1};
           } );
       }
