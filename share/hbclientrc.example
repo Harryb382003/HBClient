@@ -1,0 +1,64 @@
+# HBClient profile settings
+#
+# Copy this file to .hbclientrc in the directory containing hbclient.db.
+# Remove the leading # from a setting to change it. Leave section headings in place.
+# Every commented assignment shows the built-in default. Names are case-sensitive.
+# Settings are read when the database object is constructed.
+# Boolean switches accept 1 (enabled) or 0 (disabled).
+
+[database]
+
+# Number of distinct torrent datasets in an automatic verified SQL batch.
+# Each torrent stays with its children. A smaller batch limits rollback work.
+# Positive integer. An explicitly submitted single batch remains atomic.
+# sql_batch_size = 100
+
+[backup]
+
+# Target number of managed backup pairs to keep. Use a positive integer.
+# Choose at least 3 to allow early rotation with the default safety floor.
+# Reducing this number does not immediately purge existing files.
+# backup_qty = 3
+
+# Permit retirement of one verified snapshot before its replacement when
+# low space would otherwise prevent a backup. Set to 0 to disable this.
+# early_rotation = 1
+
+# Minimum verified snapshots that must survive early retirement. At least 2.
+# Early retirement is unavailable when backup_qty is at or below this value.
+# minimum_retained = 2
+
+# Forecast margin for the next rotation, in multiples of estimated snapshot
+# size. A value of 1.5 allows 150% plus one size per unfilled slot. Minimum 1.
+# This affects the advance warning, not the immediate space requirement.
+# space_multiplier = 1.5
+
+# Scheduling settings below are validated now. Automatic scheduling is planned.
+# Durations use whole units. Examples include 30s, 15m, 24h, 1d and 1w.
+# A bare 0 disables a time or activity trigger. Either enabled trigger can win.
+
+# Elapsed time since the last verified backup. Skip an unchanged database.
+# backup_interval = 24h
+
+# Count committed logical datasets. Routine download statistics, rolled-back
+# changes and backup bookkeeping do not qualify. Use 0 to disable this trigger.
+# backup_operations = 10000
+
+# Assess the need for a backup after startup stabilizes, before new work.
+# backup_on_startup = 1
+
+# Assess the need for a backup after a completed import.
+# backup_after_import = 1
+
+# Assess the need for a backup after recovery and reconciliation finish.
+# backup_after_recovery = 1
+
+# Minimum delay before retrying a failed scheduled backup. Must be positive.
+# backup_retry_interval = 15m
+
+[storage]
+
+# Percentage of the destination volume's total capacity to leave untouched.
+# Applies to storage assessments, including backups and database maintenance.
+# Decimal values from 0 up to, but excluding, 100 are accepted.
+# reserve_percent = 2

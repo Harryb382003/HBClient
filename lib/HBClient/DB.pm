@@ -7,6 +7,7 @@ use JSON::PP ();
 use Errno    qw(ENOENT);
 use Storable ();
 use HBClient::Errors;
+use HBClient::Config;
 use HBClient::Storage;
 use HBClient::Utils qw(human_bytes);
 use DBD::SQLite::Constants
@@ -36,40 +37,20 @@ sub new ( $class, %options ) {
         die $errors->failure( 'profile_invalid',
                               "Expected an existing profile directory\n" );
       }
-      my $sql_batch_size = $options{sql_batch_size} // 100;
-      unless ( $sql_batch_size =~ /\A[1-9][0-9]*\z/ ) {
-        die $errors->failure( 'options_invalid',
-                              "SQL batch size must be a positive integer\n" );
-      }
-      my $early_rotation   = $options{early_rotation}   // 1;
-      my $minimum_retained = $options{minimum_retained} // 2;
-      unless (    $early_rotation =~ /\A[01]\z/
-               && $minimum_retained =~ /\A[1-9][0-9]*\z/
-               && $minimum_retained >= 2 )
-      {
-        die $errors->failure( 'options_invalid',
-                              "Invalid early rotation settings\n" );
-      }
-      my $retain     = $options{retain}           // 3;
-      my $multiplier = $options{space_multiplier} // 1.5;
-      unless (    $retain =~ /\A[1-9][0-9]*\z/
-               && $multiplier =~ /\A[0-9]+(?:[.][0-9]+)?\z/
-               && $multiplier >= 1 )
-      {
-        die $errors->failure( 'options_invalid', "Invalid backup settings\n" );
+      my %settings = %options;
+      delete @settings{qw(errors space_probe migrations)};
+      my $config = eval { HBClient::Config->new( %settings ) };
+      unless ( $config ) {
+        die $errors->failure( 'configuration_invalid', "$@" );
       }
       return
           bless {
-                 sql_batch_size   => $sql_batch_size,
-                 early_rotation   => $early_rotation,
-                 minimum_retained => $minimum_retained,
-                 retain           => $retain,
-                 space_multiplier => $multiplier,
-                 storage          =>
+                 config  => $config,
+                 storage =>
                      HBClient::Storage->new(
-                                   reserve_percent => $options{reserve_percent},
-                                   space_probe     => $options{space_probe},
-                                   errors          => $errors
+                                           config      => $config,
+                                           space_probe => $options{space_probe},
+                                           errors      => $errors
                      ),
                  errors     => $errors,
                  root       => File::Spec->rel2abs( $root ),
@@ -193,7 +174,10 @@ sub verified_batch ( $self, $batch, %options ) {
 }
 
 sub verified_batches ( $self, $datasets, %options ) {
-  return $self->_verified_run( $datasets, $self->{sql_batch_size}, \%options );
+  return
+      $self->_verified_run( $datasets,
+                            $self->{config}->get( 'sql_batch_size' ),
+                            \%options );
 }
 
 sub _verified_run ( $self, $batch, $limit, $options ) {
@@ -796,7 +780,8 @@ sub initialize ( $self, %options ) {
       my $read_only = $options{read_only} // 0;
       if (
            $rebuild
-           && ( grep { $_ !~ /\A(?:expected_id|backup_dir|rebuild)\z/ }
+           && (
+                grep { $_ !~ /\A(?:expected_id|backup_dir|rebuild)\z/ }
                 keys %options ) )
       {
         die $self->{errors}
@@ -1510,15 +1495,16 @@ sub _backup_status ( $self, $dbh ) {
 
   my $current      = _database_bytes( $dbh );
   my $count        = scalar @snapshots;
-  my $sample_count = min( $count, $self->{retain} );
+  my $sample_count = min( $count, $self->{config}->get( 'backup_qty' ) );
   my $total        = 0;
   for my $offset ( 1 .. $sample_count ) {
     $total += -s $snapshots[ -$offset ];
   }
   my $average = $sample_count ? $total / $sample_count : $current;
-  my $missing = $self->{retain} - $sample_count;
-  my $forecast = ceil(
-         ( $missing + $self->{space_multiplier} ) * max( $current, $average ) );
+  my $missing = $self->{config}->get( 'backup_qty' ) - $sample_count;
+  my $forecast =
+      ceil( ( $missing + $self->{config}->get( 'space_multiplier' ) ) *
+            max( $current, $average ) );
   my $assessment =
       $self->{storage}->assess(
                                 path        => $target,
@@ -1609,8 +1595,10 @@ sub _backup_snapshot ( $self ) {
   # Early retirement is a last resort. Never use it to satisfy a forecast.
   my $retired_early = 0;
   if (    $status->{level} eq 'blocked'
-       && $self->{early_rotation}
-       && $status->{count} > $self->{minimum_retained} )
+       && $self->{config}->get( 'early_rotation' )
+       && $self->{config}->get( 'backup_qty' ) >
+       $self->{config}->get( 'minimum_retained' )
+       && $status->{count} > $self->{config}->get( 'minimum_retained' ) )
   {
     my ( $oldest, @survivors ) = @{$status->{backups}};
     my @original  = lstat $oldest;
@@ -1722,7 +1710,7 @@ sub _backup_snapshot ( $self ) {
   # Only previously observed snapshots may be retired. Leave the new
   # snapshot intact even if the clock moved backwards or cleanup fails.
   my @previous = @{$status->{backups}};
-  if ( !$retired_early && @previous >= $self->{retain} ) {
+  if ( !$retired_early && @previous >= $self->{config}->get( 'backup_qty' ) ) {
     my $oldest = shift @previous;
     my $safe   = eval {
       my $metadata = $self->_snapshot_metadata( $oldest );

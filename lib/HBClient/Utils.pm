@@ -5,7 +5,7 @@ use feature  qw(signatures);
 use Exporter qw(import);
 use POSIX    qw(ceil strftime);
 
-our @EXPORT_OK = qw(human_bytes utc_timestamp);
+our @EXPORT_OK = qw(human_bytes utc_timestamp duration_seconds);
 
 # Round a minimum space request upward so the displayed amount is sufficient.
 sub human_bytes ( $bytes, %options ) {
@@ -21,6 +21,22 @@ sub human_bytes ( $bytes, %options ) {
   }
   if ( $options{minimum} ) { $bytes = ceil( $bytes * 100 ) / 100; }
   return sprintf( '%.2f %s', $bytes, $units[$unit] );
+}
+
+# A bare zero disables a trigger. Other durations require a unit.
+sub duration_seconds ( $duration ) {
+  my %factor = ( s => 1, m => 60, h => 3600, d => 86400, w => 604800 );
+  if ( defined $duration && !ref $duration && $duration eq '0' ) { return 0; }
+  unless (    defined $duration
+           && !ref $duration
+           && $duration =~ /\A([1-9][0-9]*)([smhdw])\z/ )
+  {
+    die "Expected 0 or a positive duration in s, m, h, d or w\n";
+  }
+  my ( $count, $unit ) = ( $1, $2 );
+  my $seconds = $count * $factor{$unit};
+  if ( $seconds > 9223372036854775807 ) { die "Duration out of range\n"; }
+  return $seconds;
 }
 
 sub utc_timestamp ( $epoch ) {

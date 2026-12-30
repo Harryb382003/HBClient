@@ -2,6 +2,20 @@
 
 The first component is the SQLite profile database. Use Perlbrew Perl 5.40 with DBI and DBD::SQLite. Run `prove -l t` from the repository root. Tests use temporary profiles.
 
+## Profile configuration
+
+Copy [the commented example](share/hbclientrc.example) to `.hbclientrc` inside the profile directory alongside hbclient.db. All assignments in the template are commented out and document their defaults. Uncomment the settings to change. No configuration file is required for ordinary defaults. The application never rewrites the file.
+
+HBClient::DB reads the profile configuration when constructed. Pass `config_path => $path` to read a specific file instead. Explicit constructor settings override the selected file, which overrides built-in defaults. File errors are reported even if an override would mask them. Use `backup_qty` in place of the old constructor option `retain`. The configured SQL batch size, rotation, forecast and reserve settings apply immediately to new objects.
+
+`HBClient::Config->new(root => $profile)` reads the same settings independently. Use `$config->get('backup_interval')` to retrieve seconds. Names are case-sensitive. An assignment must appear in its declared section. Duplicate keys, unknown settings or sections, invalid values and missing explicit files are errors. Comments start with # or a semicolon on their own line or after whitespace. Booleans are 0 or 1. Durations use a positive integer followed by s, m, h, d or w. A bare 0 disables an interval or activity trigger. The retry delay must be positive.
+
+### Planned scheduling and retention changes
+
+The scheduler options are parsed and validated only. The proposed defaults are 24 hours, 10,000 committed logical datasets and a 15-minute retry delay. Time and activity will trigger independently. Exclude routine download statistics and backup bookkeeping from activity counts and change detection. A failed backup must not reset the counters.
+
+A future retention reduction will record the change time and count successful verified backups since then. For a reduction from ten to three, wait for three new verified backups, then keep the newest three. The UI may offer an explicit earlier purge. No immediate bulk deletion occurs on configuration load. Existing rotation still retires at most one snapshot per attempt and cannot yet reduce an overfull inventory to a lower target.
+
 ## Database lifecycle
 
 `HBClient::DB->new(root => $directory)` selects an existing local profile directory. Keep it outside the repository. Each local profile permits one writable HBClient instance and independent readers. During startup, the profile directory has a short exclusive lock for a writer or a shared lock for readers. Contention fails immediately. Retry after startup completes.
@@ -96,7 +110,7 @@ Both operations require the owning writer outside a transaction. Neither creates
 
 ## Backup storage
 
-Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.
+Pass `backup_qty => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.
 
 - Execution requires the current SQLite page count times page size plus the reserve. An unknown capacity blocks the attempt.
 - The forecast uses the larger of current size and the mean size of the newest retained snapshots. Multiply by unfilled slots plus the space multiplier, then add the reserve. A forecast warning permits a backup if the execution threshold is met.

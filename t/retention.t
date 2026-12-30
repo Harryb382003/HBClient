@@ -82,7 +82,7 @@ my $backup_probes = 0;
 my $profile       = tempdir( CLEANUP => 1 );
 my $custom = HBClient::DB->new(
   root             => $profile,
-  retain           => 1,
+  backup_qty       => 1,
   space_multiplier => 2,
   reserve_percent  => 5,
   space_probe      => sub ( $path ) {
@@ -99,7 +99,7 @@ $custom->backup;
 like $warnings, qr/Not enough space/, 'post-backup warning';
 is $custom->backup_status->{warning_bytes}, 5000000 + 2 * $bytes,
     'configuration honored';
-eval { HBClient::DB->new( root => $root, retain => 0 ) };
+eval { HBClient::DB->new( root => $root, backup_qty => 0 ) };
 like $@, qr/Invalid backup settings/, 'zero retention rejected';
 
 # Simulate a large import without changing the migration fixtures.

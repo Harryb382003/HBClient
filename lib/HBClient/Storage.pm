@@ -3,16 +3,20 @@ use v5.40;
 use common::sense;
 use feature qw(signatures);
 use File::Spec;
+use HBClient::Config;
 use List::Util qw(max);
 use POSIX      qw(ceil);
 use Errno      qw(EACCES EPERM);
 
 sub new ( $class, %options ) {
-  my $reserve = $options{reserve_percent} // 2;
+  my $config = delete $options{config};
+  unless ( defined $config ) {
+    my %settings = %options;
+    delete @settings{qw(errors space_probe)};
+    $config = HBClient::Config->new( %settings );
+  }
   unless (
-       !ref $reserve
-    && $reserve =~ /\A[0-9]+(?:[.][0-9]+)?\z/
-    && $reserve < 100
+    ref $config eq 'HBClient::Config'
     && ( !defined $options{space_probe} || ref $options{space_probe} eq 'CODE' )
       )
   {
@@ -24,7 +28,7 @@ sub new ( $class, %options ) {
   }
   return
       bless {
-             reserve_percent => $reserve,
+             reserve_percent => $config->get( 'reserve_percent' ),
              space_probe     => $options{space_probe}
       }, $class;
 }

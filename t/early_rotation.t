@@ -18,7 +18,7 @@ for my $case (
     my $reclaimed = 0;
     my @paths;
     my $count   = $case eq 'floor' ? 2 : $case eq 'unchanged' ? 4 : 3;
-    my %options = ( retain => $count );
+    my %options = ( backup_qty => $count );
     if ( $case eq 'disabled' ) { $options{early_rotation}   = 0 }
     if ( $case eq 'higher' )   { $options{minimum_retained} = 3 }
     my $db = HBClient::DB->new(
