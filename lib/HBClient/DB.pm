@@ -1109,6 +1109,8 @@ sub initialize ( $self, %options ) {
             {name => $name, sql => $sql, checksum => sha256_hex( $sql )};
       }
       $self->{plan} = \@plan;
+      $self->{supports_retention} =
+          @plan >= 5 && $plan[4]{name} eq '0005_backup_retention.sql';
 
      # Legacy snapshots can predate accounting even when the target supports it.
       $self->{supports_backup_state} =
@@ -1459,7 +1461,39 @@ sub initialize ( $self, %options ) {
       }
       my $status = $self->_validate( $dbh );
       unless ( $read_only ) {
-        $self->_check_next_backup( $dbh );
+        $self->_check_external( $dbh );
+        my $forecast = $self->_check_next_backup( $dbh );
+
+        # A restore may bring retention history from another inventory.
+        # Observe changes here, but never remove files during initialization.
+        if ( $self->{supports_retention} ) {
+          my $policy = $dbh->selectrow_hashref(
+                           'SELECT * FROM backup_retention WHERE singleton=1' );
+          my $target   = $self->{config}->get( 'backup_qty' );
+          my $overfull = $forecast && $forecast->{count} > $target;
+          if (    $fresh
+               || !$policy
+               || $policy->{target} != $target
+               || ( $overfull && !$policy->{deferred} ) )
+          {
+            my $deferred = 0;
+            if (    ( $policy && $target < $policy->{target} )
+                 || !$forecast
+                 || $overfull )
+            {
+              $deferred = 1;
+            }
+            $self->_transaction(
+              $dbh,
+              sub {
+                $dbh->do( 'DELETE FROM backup_replacements' );
+                $dbh->do(
+'INSERT OR REPLACE INTO backup_retention(singleton,target,changed_epoch,deferred) VALUES(1,?,?,?)',
+                  undef, $target, time, $deferred );
+                return {ok => 1};
+              } );
+          }
+        }
         $self->_check_external( $dbh );
       }
 
@@ -1707,6 +1741,13 @@ sub _backup_status ( $self, $dbh ) {
     closedir $entries;
   }
 
+  my $retention;
+  if ( $self->{supports_retention} && $self->{dbh} ) {
+    $retention = $dbh->selectrow_hashref(
+'SELECT target,changed_epoch,deferred,(SELECT count(*) FROM backup_replacements) AS replacements FROM backup_retention WHERE singleton=1'
+    );
+  }
+
   # Use the destination filesystem even when backups are on another mount.
   my $target = -d $directory ? $directory : $self->{root};
 
@@ -1744,6 +1785,7 @@ sub _backup_status ( $self, $dbh ) {
   return {
           %$assessment,
           level         => $level,
+          retention     => $retention,
           backups       => \@snapshots,
           count         => $count,
           average_bytes => $average,
@@ -1768,7 +1810,7 @@ sub _check_next_backup ( $self, $dbh, $status = undef ) {
       return;
     }
   }
-  return if $status->{level} eq 'normal';
+  if ( $status->{level} eq 'normal' ) { return $status; }
   my $blocked = $status->{level} eq 'blocked';
   my $shortfall =
         $blocked
@@ -1786,6 +1828,7 @@ sub _check_next_backup ( $self, $dbh, $status = undef ) {
                    severity  => 'WARNING',
                    message   => $message );
   warn $message;
+  return $status;
 }
 
 sub _backup_snapshot ( $self, $clock = undef ) {
@@ -1808,6 +1851,8 @@ sub _backup_snapshot ( $self, $clock = undef ) {
     die $errors->failure( 'backup_failed', "Backup rotation unavailable: $!" );
   }
   my $status = $self->_backup_status( $dbh );
+
+  my $deferred = $status->{retention} && $status->{retention}{deferred};
 
   # Early retirement is a last resort. Never use it to satisfy a forecast.
   my $retired_early = 0;
@@ -1938,6 +1983,10 @@ sub _backup_snapshot ( $self, $clock = undef ) {
       $dbh,
       sub {
         $self->_record_backup( $dbh, $backup_id, $seconds );
+        if ( $deferred ) {
+          $dbh->do( 'INSERT INTO backup_replacements(backup_id) VALUES(?)',
+                    undef, $backup_id );
+        }
         return {ok => 1};
       } );
   }
@@ -1945,24 +1994,86 @@ sub _backup_snapshot ( $self, $clock = undef ) {
   delete $self->{pending_retry};
   $self->{backup_events} = {};
 
-  # Only previously observed snapshots may be retired. Leave the new
-  # snapshot intact even if the clock moved backwards or cleanup fails.
+  # A migration safety copy may predate the retention policy. Leave
+  # decisions to the initialized writer. Never combine early and bulk removal.
+  my $target   = $self->{config}->get( 'backup_qty' );
   my @previous = @{$status->{backups}};
-  if ( !$retired_early && @previous >= $self->{config}->get( 'backup_qty' ) ) {
-    my $oldest = shift @previous;
-    my $safe   = eval {
-      my $metadata = $self->_snapshot_metadata( $oldest );
-      unless ( $metadata && $metadata->{backup_id} ) {
-        die "Missing managed metadata\n";
+  my $rotate   = @previous >= $target;
+  if ( $deferred ) {
+    $rotate = $status->{retention}{replacements} + 1 >= $target;
+  }
+  if ( $self->{dbh} && !$retired_early && $rotate ) {
+    my $rotated = eval {
+
+      # Normal rotation checks one pair. Before a bulk purge verify the
+      # complete set once, including the replacements we intend to keep.
+      my @check = $deferred ? ( @previous, $path ) : ( $previous[0] );
+      my ( %paths, %fingerprints );
+      for my $snapshot ( @check ) {
+        for my $file ( $snapshot, "$snapshot.json" ) {
+          my @info = lstat $file;
+          unless ( @info && -f _ && ( $snapshot eq $path || $info[3] == 1 ) ) {
+            die "Missing or unsafe file $file\n";
+          }
+          $fingerprints{$file} = join ':', @info[ 0, 1, 7, 9, 10 ];
+        }
+        my $metadata = $self->_snapshot_metadata( $snapshot );
+        unless ( $metadata && $metadata->{backup_id} ) {
+          die "Missing metadata for $snapshot\n";
+        }
+        my $candidate =
+            $self->_open_snapshot( $snapshot, $metadata,
+                                   $verified->{database_id} );
+        $candidate->disconnect;
+        my $id = $metadata->{backup_id};
+        if ( exists $paths{$id} ) { die "Duplicate backup ID for $snapshot\n"; }
+        $paths{$id} = $snapshot;
       }
-      my $candidate =
-          $self->_open_snapshot( $oldest, $metadata, $verified->{database_id} );
-      $candidate->disconnect;
+
+      my @retire;
+      if ( $deferred ) {
+        my $ids = $dbh->selectcol_arrayref(
+           'SELECT backup_id FROM backup_replacements ORDER BY sequence DESC' );
+        my @available = grep { exists $paths{$_} } @$ids;
+        if ( @available < $target ) {
+          die "Waiting for $target available replacements\n";
+        }
+        my %keep = map { $paths{$_} => 1 } @available[ 0 .. $target - 1 ];
+        @retire = grep { !$keep{$_} } @previous;
+      } else {
+        push @retire, $previous[0];
+      }
+      for my $file ( keys %fingerprints ) {
+        my @info = lstat $file;
+        unless (  @info
+               && -f _
+               && $fingerprints{$file} eq join( ':', @info[ 0, 1, 7, 9, 10 ] ) )
+        {
+          die "File changed during verification: $file\n";
+        }
+      }
+      for my $oldest ( @retire ) {
+        $self->_check_external( $dbh );
+        unless ( _retire_snapshot( $oldest ) ) {
+          die "Cannot safely retire $oldest\n";
+        }
+      }
+      if ( $deferred ) {
+        $self->_transaction(
+          $dbh,
+          sub {
+            $dbh->do( 'DELETE FROM backup_replacements' );
+            $dbh->do(
+                   'UPDATE backup_retention SET deferred=0 WHERE singleton=1' );
+            return {ok => 1};
+          } );
+      }
       1;
     };
-    $self->_check_external( $dbh );
-    unless ( $safe && !-l $oldest && _retire_snapshot( $oldest ) ) {
-      my $message = "Backup saved but could not safely retire $oldest\n";
+    unless ( $rotated ) {
+      my $failure = $@;
+      my $reason  = ref $failure eq 'HASH' ? $failure->{message} : "$failure";
+      my $message = "Backup saved but retention deferred: $reason";
       $errors->report(
                        condition => 'backup_failed',
                        severity  => 'WARNING',

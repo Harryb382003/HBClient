@@ -17,7 +17,9 @@
 
 # Target number of managed backup pairs to keep. Use a positive integer.
 # Choose at least 3 to allow early rotation with the default safety floor.
-# Reducing this number does not immediately purge existing files.
+# After a reduction, wait for this many new verified backups before
+# purging excess pairs. Budget for both sets during the transition.
+# Low-space early retirement remains independently configurable.
 # backup_qty = 3
 
 # Permit retirement of one verified snapshot before its replacement when

@@ -40,9 +40,14 @@ Call `$scheduler->run` on each application tick. It returns the decision with at
 
 FAILED includes the error message. While the writer remains eligible and its baseline is unchanged, the scheduler saves a retry deadline measured from failure (default 15 minutes). RETRY_WAIT reports the remaining seconds and outstanding reasons. Additional activity cannot bypass the delay. If saving the deadline fails, retry_persisted is false and retry_error describes why. The delay then lasts only in memory and may be lost on restart. A successful manual backup clears the delay.
 
-### Planned retention changes
+### Changing backup retention
 
-A future retention reduction will record the change time and count successful verified backups since then. For a reduction from ten to three, wait for three new verified backups, then keep the newest three. The UI may offer an explicit earlier purge. No immediate bulk deletion occurs on configuration load. Existing rotation still retires at most one snapshot per attempt and cannot yet reduce an overfull inventory to a lower target.
+The writer records the effective `backup_qty` and observation time when it opens. An increase allows future backups to fill the additional slots. A decrease starts a new count of verified replacements. For example, reducing ten to three keeps all ten through two successful backups under normal storage conditions. The third successful backup triggers verification and retirement of the excess pairs. Allow space for thirteen snapshots at the peak. A separately enabled low-space early retirement can still remove one pair and precludes a bulk purge on that attempt.
+
+`$db->backup_status->{retention}` reports target, changed_epoch, deferred and replacements. Manual and scheduled backups count once their publication and bookkeeping succeed. The count survives restarts. HBClient checks the recorded backup IDs against available pairs in publication order before cleanup. A missing replacement cannot satisfy the target. Failed verification postpones cleanup. A filesystem failure can leave a partial cleanup for the next successful backup.
+
+Changing the target again resets progress. An increase that still leaves an overfull inventory starts a fresh wait at the new target. Restoring a database resets progress against the destination inventory. Opening a legacy overfull profile starts the same waiting period. Migration safety copies do not count as replacements.
+
 
 ## Database lifecycle
 
@@ -142,7 +147,7 @@ Pass `backup_qty => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to 
 
 - Execution requires the current SQLite page count times page size plus the reserve. An unknown capacity blocks the attempt.
 - The forecast uses the larger of current size and the mean size of the newest retained snapshots. Multiply by unfilled slots plus the space multiplier, then add the reserve. A forecast warning permits a backup if the execution threshold is met.
-- Verified snapshots use UTC names like `hbclient-20261229-140000-123456.db`. Only matching names with this database identity participate. Older randomly named backups, symlinks and unrelated databases are left alone. Normally the oldest excess snapshot is retired after publishing a verified replacement. At most one snapshot is retired per attempt. Failed cleanup is reported and may leave extra files.
+- Verified snapshots use UTC names like `hbclient-20261229-140000-123456.db`. Only matching names with this database identity participate. Older randomly named backups, symlinks and unrelated databases are left alone. Normally the oldest excess snapshot is retired after publishing a verified replacement. Deferred retention cleanup can retire multiple excess pairs together. Failed cleanup is reported and may leave extra files.
 - These checks estimate space and cannot prevent competing writes or filesystem errors. Keep independent off-volume backups.
 
 ### Early rotation
