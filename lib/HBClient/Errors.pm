@@ -7,6 +7,7 @@ use POSIX         ();
 
 # Codes identify conditions. Only a specific handler can confirm resolution.
 my %codes = (
+              invalid_batch_record           => 1030,
               external_database_modification => 1027,
               checksum_failed                => 1028,
               shutdown_unverified            => 1029,

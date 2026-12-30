@@ -11,12 +11,10 @@ $db->initialize( create => 1 );
 my $dbh = $db->{dbh};
 $dbh->do( 'CREATE TABLE sample(ih TEXT PRIMARY KEY, n INTEGER)' );
 my @sizes;
-my $bad  = 0;
-my $stop = 0;
+my $bad = 0;
 my %operations = (
   write => sub ( $ih, $record ) {
     my $n = $record->{n};
-    if ( $n == $stop ) { die "stop batch\n"; }
     $dbh->do( 'INSERT OR REPLACE INTO sample VALUES(?,?)',
               undef, $ih, $n == $bad ? -1 : $n );
     return 1;
@@ -55,15 +53,84 @@ is $result->{attempts},                4, 'includes retry';
 is scalar keys %{$result->{rejected}}, 1, 'one rejection';
 is scalar @{$result->{committed}},     6, 'remaining records committed';
 $dbh->do( 'DELETE FROM sample' );
-eval { $db->verified_batches( {%input, z => {}}, %operations ) };
-like $@, qr/Invalid ih/, 'bad final key caught before first commit';
-is $dbh->selectrow_array( 'SELECT count(*) FROM sample' ), 0, 'no writes';
-$bad  = 0;
-$stop = 5;
-eval { $db->verified_batches( \%input, %operations ) };
+my @keys   = map { sprintf( '%040x', $_ ) } 1 .. 7;
+my $v2     = 'a' x 64;
+my $broken = 'c' x 40;
+my %mixed = (
+              %input,
+              $v2         => {n => 8},
+              $broken     => [],
+              'Z' x 40    => {},
+              ''          => undef,
+              " $keys[0]" => {n => 9} );
+my %report;
+$bad    = 0;
+@sizes  = ();
+$result = $db->verified_batches( \%mixed, %operations, report => \%report );
+is_deeply \%report,           $result,     'published report matches return';
+is_deeply \@sizes,            [ 3, 3, 2 ], 'only valid records consume slots';
+is_deeply $report{committed}, [ @keys, $v2 ], 'both ih lengths accepted';
+is_deeply $report{rejected},
+    {
+     $broken     => 'Expected a dataset hash',
+     'Z' x 40    => 'Invalid ih',
+     ''          => 'Invalid ih',
+     " $keys[0]" => 'Invalid ih'
+    },
+    'invalid inputs retained exactly';
+ok $report{ok}, 'partial success';
+open my $log, '<', "$root/logs/errors.log" or die $!;
+my @invalid = grep {/invalid_batch_record/} <$log>;
+close $log;
+is scalar @invalid, 4, 'one error per invalid record';
+unlike join( '', @invalid ), qr/Z{40}/, 'malformed key excluded from logs';
+
+is $dbh->selectrow_array( 'SELECT count(*) FROM sample' ), 8,
+    'only valid rows persisted';
+$dbh->do( 'DELETE FROM sample' );
+
+# Batch 1 retries without record 2. Batch 2 rolls back 4 and fails on 5.
+$bad = 2;
+$dbh->do(
+  q{CREATE TEMP TRIGGER break_batch BEFORE INSERT ON sample
+ WHEN NEW.n=5 BEGIN SELECT RAISE(ABORT,'stop batch'); END} );
+eval { $db->verified_batches( \%mixed, %operations, report => \%report ) };
 like $@, qr/stop batch/, 'exception stops processing';
-is $dbh->selectrow_array( 'SELECT count(*) FROM sample' ), 3,
-    'only first batch committed';
+is $report{ok},       0, 'aborted run marked unsuccessful';
+is $report{batches},  2, 'includes interrupted batch';
+is $report{attempts}, 3, 'includes retry and failed attempt';
+is_deeply $report{committed}, [ @keys[ 0, 2 ] ], 'earlier commits preserved';
+is_deeply $report{failed},    [ @keys[ 3, 4 ] ], 'attempted rows rolled back';
+is_deeply $report{unattempted}, [ @keys[ 5, 6 ], $v2 ],
+    'rest of current and later batches untouched';
+is_deeply $report{rejected},
+    {%{$result->{rejected}}, $keys[1] => 'dataset.n: value differs'},
+    'preflight and verification rejects preserved';
+is_deeply $dbh->selectcol_arrayref( 'SELECT ih FROM sample ORDER BY ih' ),
+    $report{committed}, 'report agrees with database';
+
+# Real SQL failure during retry after the first pass tried all three.
+$dbh->do( 'DELETE FROM sample' );
+$dbh->do( 'DROP TRIGGER break_batch' );
+@sizes = ();
+my $retry_writer = sub ( $ih, $record ) {
+  if ( @sizes ) { $dbh->do( 'INSERT INTO missing_table VALUES(1)' ); }
+  return $operations{write}->( $ih, $record );
+};
+eval {
+  $db->verified_batch(
+                       {map { $_ => $input{$_} } @keys[ 0 .. 2 ]}, %operations,
+                       write  => $retry_writer,
+                       report => \%report );
+};
+like $@, qr/missing_table/, 'SQL error survives reporting';
+is_deeply $report{failed}, [ @keys[ 0, 2 ] ],
+    'failed retry counts attempts across both passes';
+is_deeply $report{rejected}, {$keys[1] => 'dataset.n: value differs'},
+    'first mismatch preserved';
+is_deeply $report{committed}, [], 'no stale successes';
+is $dbh->selectrow_array( 'SELECT count(*) FROM sample' ), 0,
+    'failed retry left no rows';
 $db->close;
 
 for my $invalid ( 0, -1, 1.5, 'abc' ) {

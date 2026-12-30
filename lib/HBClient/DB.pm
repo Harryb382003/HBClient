@@ -183,136 +183,169 @@ sub _require_writer ( $self ) {
   }
 }
 
-# Validate the complete input before the first independent commit.
-sub _batch_keys ( $self, $batch, $options ) {
-  $self->_require_writer;
-  if ( $self->in_transaction ) {
-    die $self->{errors}->failure( 'transaction_active',
-                              "Verified batch requires its own transaction\n" );
-  }
-  my ( $write, $read ) = @$options{qw(write read)};
-  unless (    ref $batch eq 'HASH'
-           && ref $write eq 'CODE'
-           && ref $read eq 'CODE' )
-  {
-    die $self->{errors}->failure( 'options_invalid',
-                                 "Expected ih map and write/read callbacks\n" );
-  }
-  my @pending = sort keys %$batch;
-  for my $ih ( @pending ) {
-    unless ( $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/
-             && ref $batch->{$ih} eq 'HASH' )
-    {
-      die $self->{errors}->failure( 'options_invalid',
-                                    "Invalid ih dataset in prepared batch\n" );
-    }
-  }
-  return \@pending;
-}
-
-# Callers needing one rollback boundary use verified_batch directly.
-sub verified_batches ( $self, $datasets, %options ) {
-  my @remaining = $self->{errors}->guard(
-    'validate SQL batches',
-    sub {
-      return $self->_batch_keys( $datasets, \%options );
-    }
-  )->@*;
-  my $summary =
-      {ok => 1, batches => 0, attempts => 0, committed => [], rejected => {}};
-  while ( @remaining ) {
-    my @keys = splice @remaining, 0, $self->{sql_batch_size};
-    my %batch;
-    for my $ih ( @keys ) {
-      $batch{$ih} = $datasets->{$ih};
-    }
-    my $result = $self->verified_batch( \%batch, %options );
-    ++$summary->{batches};
-    $summary->{attempts} += $result->{attempts};
-    push @{$summary->{committed}}, @{$result->{committed}};
-    for my $ih ( keys %{$result->{rejected}} ) {
-      $summary->{rejected}{$ih} = $result->{rejected}{$ih};
-    }
-  }
-  if ( $summary->{batches} && !@{$summary->{committed}} ) {
-    $summary->{ok} = 0;
-  }
-  return $summary;
-}
-
+# A single explicit batch has one rollback boundary regardless of size.
 sub verified_batch ( $self, $batch, %options ) {
+  return $self->_verified_run( $batch, undef, \%options );
+}
+
+sub verified_batches ( $self, $datasets, %options ) {
+  return $self->_verified_run( $datasets, $self->{sql_batch_size}, \%options );
+}
+
+sub _verified_run ( $self, $batch, $limit, $options ) {
   return $self->{errors}->guard(
     'verified batch',
     sub {
-      my @pending = $self->_batch_keys( $batch, \%options )->@*;
-      my $dbh     = $self->{dbh};
-      my ( $write, $read ) = @options{qw(write read)};
-      my $summary = {ok => 1, attempts => 0, committed => [], rejected => {}};
-      return $summary unless @pending;
-      for my $attempt ( 1, 2 ) {
-        $summary->{attempts} = $attempt;
-        my %differences;
-        my $result = $self->_transaction(
-          $dbh,
-          sub {
-            for my $ih ( @pending ) {
-
-              # A writer must never alter the verification baseline.
-              my $success = $write->( $ih, Storable::dclone( $batch->{$ih} ) );
-              unless ( defined $success && !ref $success && $success eq '1' ) {
-                die "Batch write failed for $ih\n";
-              }
-            }
-            my $rows = $read->( [@pending] );
-            unless ( ref $rows eq 'HASH' ) {
-              die "Verification query failed\n";
-            }
-            my %requested = map { $_ => 1 } @pending;
-            for my $ih ( keys %$rows ) {
-              unless ( $requested{$ih} ) {
-                die "Verification returned an unexpected ih\n";
-              }
-            }
-            for my $ih ( @pending ) {
-              unless ( exists $rows->{$ih} ) {
-                $differences{$ih} = 'missing dataset';
-                next;
-              }
-              my $difference =
-                  _difference( $batch->{$ih}, $rows->{$ih}, 'dataset' );
-              if ( defined $difference ) { $differences{$ih} = $difference; }
-            }
-            return {ok => keys( %differences ) ? 0 : 1};
-          } );
-        if ( $result->{ok} ) {
-          $summary->{committed} = [@pending];
-          return $summary;
+      my ( $write, $read, $report ) = @$options{qw(write read report)};
+      unless (    ref $batch eq 'HASH'
+               && ref $write eq 'CODE'
+               && ref $read eq 'CODE' )
+      {
+        die $self->{errors}->failure( 'options_invalid',
+                                 "Expected ih map and write/read callbacks\n" );
+      }
+      if ( exists $options->{report}
+           && ( ref $report ne 'HASH' || $report == $batch ) )
+      {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Expected a separate report hash\n" );
+      }
+      my $summary = {
+                     ok          => 0,
+                     batches     => 0,
+                     attempts    => 0,
+                     committed   => [],
+                     rejected    => {},
+                     failed      => [],
+                     unattempted => []};
+      my @remaining = sort keys %$batch;
+      my @current;
+      my %attempted;
+      my $completed = eval {
+        $self->_require_writer;
+        if ( $self->in_transaction ) {
+          die $self->{errors}->failure( 'transaction_active',
+                              "Verified batch requires its own transaction\n" );
         }
+        my $dbh = $self->{dbh};
 
-        # Record evidence after rollback, before a retry could itself fail.
-        for my $ih ( sort keys %differences ) {
-          $summary->{rejected}{$ih} = $differences{$ih};
+   # Classify all input first. Invalid rows never use a batch slot or reach SQL.
+        for my $ih ( @remaining ) {
+          my $reason;
+          my $valid_ih = $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/;
+          unless ( $valid_ih ) {
+            $reason = 'Invalid ih';
+          } elsif ( ref $batch->{$ih} ne 'HASH' ) {
+            $reason = 'Expected a dataset hash';
+          } else {
+            next;
+          }
+          $summary->{rejected}{$ih} = $reason;
+
+# Arbitrary malformed keys may contain private data. Keep them in the caller's report only.
           $self->{errors}->report(
-                                   condition => 'verification_mismatch',
+                                   condition => 'invalid_batch_record',
                                    operation => 'verified batch',
                                    scope     => 'TORRENT',
-                                   ih        => $ih,
-                                   attempt   => $attempt,
-                                   variant   => $differences{$ih},
-                                   message   => $differences{$ih} );
+                                   variant   => $reason,
+                                   message   => $reason,
+                                   ih        => ( $valid_ih ? $ih : undef ) );
         }
-        if ( $attempt == 2 ) {
-          die $self->{errors}->failure(
-            'verification_retry_failed',
-"Batch verification failed on second attempt; no records committed\n"
-          );
+        @remaining = grep { !exists $summary->{rejected}{$_} } @remaining;
+        while ( @remaining ) {
+          @current   = splice @remaining, 0, ( $limit // scalar @remaining );
+          %attempted = ();
+          ++$summary->{batches};
+          my @pending = @current;
+          for my $attempt ( 1, 2 ) {
+            ++$summary->{attempts};
+            my %differences;
+            my $result = $self->_transaction(
+              $dbh,
+              sub {
+                for my $ih ( @pending ) {
+                  $attempted{$ih} = 1;
+
+                  # A writer must never alter the verification baseline.
+                  my $success =
+                      $write->( $ih, Storable::dclone( $batch->{$ih} ) );
+                  unless (    defined $success
+                           && !ref $success
+                           && $success eq '1' )
+                  {
+                    die "Batch write failed for $ih\n";
+                  }
+                }
+                my $rows = $read->( [@pending] );
+                unless ( ref $rows eq 'HASH' ) {
+                  die "Verification query failed\n";
+                }
+                my %requested = map { $_ => 1 } @pending;
+                for my $ih ( keys %$rows ) {
+                  unless ( $requested{$ih} ) {
+                    die "Verification returned an unexpected ih\n";
+                  }
+                }
+                for my $ih ( @pending ) {
+                  unless ( exists $rows->{$ih} ) {
+                    $differences{$ih} = 'missing dataset';
+                    next;
+                  }
+                  my $difference =
+                      _difference( $batch->{$ih}, $rows->{$ih}, 'dataset' );
+                  if ( defined $difference ) {
+                    $differences{$ih} = $difference;
+                  }
+                }
+                return {ok => keys( %differences ) ? 0 : 1};
+              } );
+            if ( $result->{ok} ) {
+              push @{$summary->{committed}}, @pending;
+              last;
+            }
+
+            # Record evidence after rollback, before a retry could itself fail.
+            for my $ih ( sort keys %differences ) {
+              $summary->{rejected}{$ih} = $differences{$ih};
+              $self->{errors}->report(
+                                       condition => 'verification_mismatch',
+                                       operation => 'verified batch',
+                                       scope     => 'TORRENT',
+                                       ih        => $ih,
+                                       attempt   => $attempt,
+                                       variant   => $differences{$ih},
+                                       message   => $differences{$ih} );
+            }
+            if ( $attempt == 2 ) {
+              die $self->{errors}->failure( 'verification_retry_failed',
+"Batch verification failed on second attempt; current batch rolled back\n"
+              );
+            }
+            @pending = grep { !exists $differences{$_} } @pending;
+            unless ( @pending ) { last; }
+          }
+          @current = ();
         }
-        @pending = grep { !exists $differences{$_} } @pending;
-        unless ( @pending ) {
-          $summary->{ok} = 0;
-          return $summary;
+        1;
+      };
+      my $failure = $@;
+      if ( $completed ) {
+        if ( !keys( %$batch ) || @{$summary->{committed}} ) {
+          $summary->{ok} = 1;
+        }
+      } else {
+
+      # Preserve earlier commits and confirmed rejections across a failed retry.
+      # A write attempted on either pass belongs to the failed transaction.
+        for my $ih ( @current, @remaining ) {
+          if   ( exists $summary->{rejected}{$ih} ) { next; }
+          if   ( $attempted{$ih} ) { push @{$summary->{failed}}, $ih; }
+          else                     { push @{$summary->{unattempted}}, $ih; }
         }
       }
+      if     ( defined $report ) { %$report = %$summary; }
+      unless ( $completed )      { die $failure; }
+      return $summary;
     } );
 }
 

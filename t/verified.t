@@ -107,8 +107,11 @@ $result = $db->verified_batch( \%batch, %operations );
 is $result->{rejected}{$third}, 'missing dataset', 'omission detected';
 is_deeply $reader->( [ $first, $second ] ),
     {$first => $batch{$first}, $second => $batch{$second}}, 'updates committed';
-eval { $db->verified_batch( {uc( $first ) => {}}, %operations ) };
-like $@, qr/Invalid ih/, 'no normalization';
+my $invalid = $db->verified_batch( {uc( $first ) => {}}, %operations );
+is_deeply $invalid->{rejected}, {uc( $first ) => 'Invalid ih'},
+    'no normalization';
+is $invalid->{attempts}, 0, 'invalid input starts no transaction';
+is $invalid->{ok},       0, 'all invalid is unsuccessful';
 eval {
   $db->transaction( sub { $db->verified_batch( \%batch, %operations ) } );
 };
