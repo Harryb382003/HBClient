@@ -45,13 +45,14 @@
 # changes and backup bookkeeping do not qualify. Use 0 to disable this trigger.
 # backup_operations = 10000
 
-# Assess the need for a backup after startup stabilizes, before new work.
+# Back up once after startup stabilizes, before new work.
 # backup_on_startup = 1
 
-# Assess the need for a backup after a completed import.
+# Back up after a completed bulk import with committed records.
 # backup_after_import = 1
 
-# Assess the need for a backup after recovery and reconciliation finish.
+# Back up after recovery and reconciliation finish. Startup and recovery
+# share one snapshot when both are enabled.
 # backup_after_recovery = 1
 
 # Minimum delay before retrying a failed scheduled backup. Must be positive.

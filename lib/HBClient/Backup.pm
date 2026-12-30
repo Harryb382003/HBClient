@@ -21,10 +21,16 @@ sub new ( $class, %options ) {
 # A decision never consumes a trigger. Only a published backup with a
 # committed baseline resets the elapsed time and activity measurements.
 sub status ( $self ) {
-  my $state = $self->{db}->backup_schedule_input;
+  return $self->_decision( 0 );
+}
+
+sub _decision ( $self, $ready ) {
+  my $state = $self->{db}->backup_schedule_input( $ready );
   if ( my $blocker = $state->{blocked_by} ) {
     my $disposition =
-        ( $blocker eq 'active_transaction' || $blocker eq 'backup_running' )
+        (    $blocker eq 'active_transaction'
+          || $blocker eq 'backup_running'
+          || $blocker eq 'recovery_in_progress' )
         ? 'DEFERRED'
         : 'SUSPENDED';
     return {
@@ -59,6 +65,17 @@ sub status ( $self ) {
     unless ( $operations_remaining ) { push @reasons, 'operations'; }
   }
 
+  my $events = delete $state->{events};
+  if ( $events->{startup} && $config->get( 'backup_on_startup' ) ) {
+    push @reasons, 'startup';
+  }
+  if ( $events->{import} && $config->get( 'backup_after_import' ) ) {
+    push @reasons, 'import';
+  }
+  if ( $events->{recovery} && $config->get( 'backup_after_recovery' ) ) {
+    push @reasons, 'recovery';
+  }
+
   my $retry_wait = 0;
   if ( defined $state->{retry_after_epoch} ) {
     $retry_wait = max( 0, $state->{retry_after_epoch} - $now );
@@ -90,8 +107,12 @@ sub due ( $self ) {
 
 # One application tick can publish at most one snapshot, even when both
 # triggers are due. The writer owns the baseline and the shared retry gate.
-sub run ( $self ) {
-  my $status = $self->status;
+sub run ( $self, %options ) {
+  my $ready = delete $options{ready} // 0;
+  if ( keys %options || ref $ready || $ready !~ /\A[01]\z/ ) {
+    die "Expected ready => 0 or 1\n";
+  }
+  my $status = $self->_decision( $ready );
   unless ( $status->{due} ) { return {%$status, attempted => 0}; }
 
   my $path    = eval { $self->{db}->backup( clock => $self->{clock} ) };
@@ -119,7 +140,10 @@ sub run ( $self ) {
             blocked_by  => $current->{blocked_by}};
   }
   my $deadline = $current->{checked_epoch} + $status->{backup_retry_interval};
-  my $saved    = eval { $self->{db}->record_backup_retry( $deadline ) };
+  my $events   = join ',',
+      grep { $_ eq 'startup' || $_ eq 'import' || $_ eq 'recovery' }
+      @{$status->{reasons}};
+  my $saved = eval { $self->{db}->record_backup_retry( $deadline, $events ) };
   my $result = {
                 disposition       => 'FAILED',
                 attempted         => 1,

@@ -177,10 +177,17 @@ sub verified_batch ( $self, $batch, %options ) {
 }
 
 sub verified_batches ( $self, $datasets, %options ) {
-  return
+  my $summary =
       $self->_verified_run( $datasets,
                             $self->{config}->get( 'sql_batch_size' ),
                             \%options );
+
+  # Ordinary batched updates are not necessarily an import. Signal only
+  # after every batch has returned and there is committed work to protect.
+  if ( $options{bulk_import} && $summary->{ok} && @{$summary->{committed}} ) {
+    $self->{backup_events}{import} = 1;
+  }
+  return $summary;
 }
 
 sub _verified_run ( $self, $batch, $limit, $options ) {
@@ -431,7 +438,7 @@ sub _record_operations ( $self, $dbh, %options ) {
 }
 
 sub _read_backup_state ( $self, $dbh, $schedule = 0 ) {
-  my $retry_column = $schedule ? ', retry_after_epoch' : '';
+  my $retry_column = $schedule ? ', retry_after_epoch, retry_events' : '';
   my $state = $dbh->selectrow_hashref(
     qq{
  SELECT operation_count, last_backup_operations, last_backup_epoch, last_backup_id,
@@ -457,7 +464,7 @@ sub backup_state ( $self ) {
 
 # Expose only committed state to scheduling. A savepoint can still roll
 # back, so even a read of this writer's counters must wait for commit.
-sub backup_schedule_input ( $self ) {
+sub backup_schedule_input ( $self, $ready = 0 ) {
   return $self->{errors}->guard(
     'backup schedule',
     sub {
@@ -481,6 +488,22 @@ sub backup_schedule_input ( $self ) {
         return {blocked_by => 'backup_running'};
       }
       my $state = $self->_read_backup_state( $dbh, 1 );
+
+      # Multiple schedulers can share the writer. Only the application
+      # knows when reconciliation has finished and new work can begin.
+      if ( $ready && !$self->{startup_complete} ) {
+        $self->{startup_complete} = 1;
+        $self->{backup_events}{startup} = 1;
+        if ( $self->{recovering} ) { $self->{backup_events}{recovery} = 1; }
+      }
+      if ( $self->{recovering} && !$self->{startup_complete} ) {
+        return {blocked_by => 'recovery_in_progress'};
+      }
+      my %events = %{$self->{backup_events}};
+      for my $event ( split /,/, delete $state->{retry_events} ) {
+        $events{$event} = 1;
+      }
+      $state->{events} = \%events;
       if ( defined $self->{pending_retry} ) {
         $state->{retry_after_epoch} = $self->{pending_retry};
       }
@@ -500,7 +523,7 @@ sub backup_schedule_input ( $self ) {
 
 # A failed snapshot may coincide with an unwritable profile. Keep a
 # writer-local deadline as a fallback until the database accepts the update.
-sub record_backup_retry ( $self, $deadline ) {
+sub record_backup_retry ( $self, $deadline, $events = "" ) {
   return $self->{errors}->guard(
     'backup retry',
     sub {
@@ -523,8 +546,8 @@ sub record_backup_retry ( $self, $deadline ) {
         sub {
           my $updated =
               $self->{dbh}->do(
-                'UPDATE backup_state SET retry_after_epoch=? WHERE singleton=1',
-                undef, $deadline );
+'UPDATE backup_state SET retry_after_epoch=?, retry_events=? WHERE singleton=1',
+            undef, $deadline, $events );
           unless ( $updated == 1 ) {
             die $self->{errors}
                 ->failure( 'backup_state_invalid', "Missing backup state\n" );
@@ -1442,6 +1465,9 @@ sub initialize ( $self, %options ) {
 
       # Transfer ownership only when startup has fully succeeded. All
       # earlier failures automatically close the lexical lock handles.
+      $self->{startup_complete} = 0;
+      $self->{recovering}       = $rebuild || defined $restore;
+      $self->{backup_events}    = {};
       $self->{application_lock} = $application_lock;
       $self->{dbh}              = $dbh;
       $self->{owner_pid}        = $$;
@@ -1917,6 +1943,7 @@ sub _backup_snapshot ( $self, $clock = undef ) {
   }
 
   delete $self->{pending_retry};
+  $self->{backup_events} = {};
 
   # Only previously observed snapshots may be retired. Leave the new
   # snapshot intact even if the clock moved backwards or cleanup fails.
