@@ -20,9 +20,20 @@ For ordinary transaction and savepoint calls use operations => N after the callb
 
 Publishing a verified snapshot pair advances the live baseline to the current count and the manifest's epoch and ID. On restoration, the staged copy takes its baseline from the selected managed snapshot. Filesystem publication and the SQLite state update are separate. If bookkeeping fails after publication, the new pair stays on disk, the old baseline remains due and the caller receives an error. A retry can produce an additional backup.
 
-### Planned scheduling and retention changes
+### Backup scheduling decisions
 
-The automatic scheduler is still pending. The proposed defaults are 24 hours, 10,000 committed logical datasets and a 15-minute retry delay. The interval sets a maximum backup age even when no operations occurred. Activity can trigger an earlier backup.
+Create `HBClient::Backup->new(db => $db)` for the open writer. It uses the profile's effective configuration and the system clock. Tests may supply `clock => sub { return $epoch }` and an optional HBClient::Config object via `config`.
+
+- `$scheduler->status` returns the disposition, a boolean due flag and a reasons list. For an eligible writer it also includes the persistent counters, interval deadline, seconds remaining, overdue seconds and operations remaining.
+- `$scheduler->due` checks the same conditions and returns the boolean. If you also need the reasons, read status once.
+- DUE means the interval elapsed or the committed operation threshold was reached. Simultaneous triggers produce one decision with both reasons. WAITING means neither enabled threshold has been reached. DISABLED means both periodic triggers are zero.
+- DEFERRED avoids reading uncommitted activity during a transaction. SUSPENDED covers independent readers, inherited handles and detected external modifications awaiting review. The blocked_by field explains the decision.
+
+The default interval is 24 hours, including idle time. The first deadline uses the database creation timestamp until there is a verified backup. The default activity threshold is 10,000 operations. Zero disables either trigger independently and leaves its countdown undefined. Polling never writes a snapshot or advances the baseline. An overdue backup remains due across restarts and failed attempts until a successful backup updates the scheduling state.
+
+Automatic execution, retry timing and startup, import and recovery event integration are pending. The scheduler does not install a timer or replace the writer's external-change checks.
+
+### Planned retention changes
 
 A future retention reduction will record the change time and count successful verified backups since then. For a reduction from ten to three, wait for three new verified backups, then keep the newest three. The UI may offer an explicit earlier purge. No immediate bulk deletion occurs on configuration load. Existing rotation still retires at most one snapshot per attempt and cannot yet reduce an overfull inventory to a lower target.
 

@@ -454,6 +454,43 @@ sub backup_state ( $self ) {
     } );
 }
 
+# Expose only committed state to scheduling. A savepoint can still roll
+# back, so even a read of this writer's counters must wait for commit.
+sub backup_schedule_input ( $self ) {
+  return $self->{errors}->guard(
+    'backup schedule',
+    sub {
+      my $dbh = $self->{dbh};
+      unless ( $dbh ) {
+        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+      }
+      if ( $self->{owner_pid} != $$ ) {
+        return {blocked_by => 'inherited_connection'};
+      }
+      unless ( $self->{application_lock} ) {
+        return {blocked_by => 'read_only'};
+      }
+      if ( $self->{incident} ) {
+        return {blocked_by => 'external_modification'};
+      }
+      if ( $self->in_transaction || !$dbh->sqlite_get_autocommit ) {
+        return {blocked_by => 'active_transaction'};
+      }
+      my $state = $self->_read_backup_state( $dbh );
+      unless ( defined $state->{last_backup_epoch} ) {
+        ( $state->{created_on} ) = $dbh->selectrow_array(
+                     'SELECT created_on FROM database_info WHERE singleton=1' );
+        unless ( defined $state->{created_on}
+                 && $state->{created_on} =~ /\A[0-9]+\z/ )
+        {
+          die $self->{errors}->failure( 'backup_state_invalid',
+                                "Missing or invalid database creation time\n" );
+        }
+      }
+      return {%$state, config => $self->{config}};
+    } );
+}
+
 # Update the live writer only after publishing both files. A restored
 # snapshot predates its own publication, so set its baseline on the stage.
 sub _record_backup ( $self, $dbh, $id, $epoch ) {
