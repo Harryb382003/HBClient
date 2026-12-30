@@ -116,6 +116,9 @@ sub _validate ( $self, $dbh, $full = 0 ) {
                                    "Migration history mismatch at $version\n" );
     }
   }
+  if ( $self->{supports_backup_state} && $version >= 2 ) {
+    $self->_read_backup_state( $dbh );
+  }
   return {database_id => $identity, schema_version => $version};
 }
 
@@ -184,6 +187,17 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
   return $self->{errors}->guard(
     'verified batch',
     sub {
+      my $count_operations =
+          exists $options->{count_operations}
+          ? $options->{count_operations}
+          : 1;
+      unless (    defined $count_operations
+               && !ref $count_operations
+               && $count_operations =~ /\A[01]\z/ )
+      {
+        die $self->{errors}
+            ->failure( 'options_invalid', "count_operations must be 0 or 1\n" );
+      }
       my ( $write, $read, $report ) = @$options{qw(write read report)};
       unless (    ref $batch eq 'HASH'
                && ref $write eq 'CODE'
@@ -331,7 +345,8 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
                   $measured_at = time;
                 }
                 return {ok => 1};
-              } );
+              },
+              operations => $count_operations ? scalar @pending : 0 );
             if ( $result->{ok} ) {
               $budget -= $required;
               ++$since_probe;
@@ -388,21 +403,85 @@ sub in_transaction ( $self ) {
   return defined $self->{transaction_state} ? 1 : 0;
 }
 
-sub transaction ( $self, $work ) {
+# Database methods declare logical work. SQLite row counts include children
+# and bookkeeping, so they cannot tell us how many operations to count.
+sub _record_operations ( $self, $dbh, %options ) {
+  my $operations = $options{operations};
+  if ( keys( %options ) != 1 || !exists $options{operations} ) {
+    die $self->{errors}->failure( 'options_invalid',
+                            "Expected operations as the transaction option\n" );
+  }
+  unless (    defined $operations
+           && !ref $operations
+           && $operations =~ /\A(?:0|[1-9][0-9]*)\z/
+           && $operations <= 9223372036854775807 )
+  {
+    die $self->{errors}->failure( 'options_invalid',
+                           "Expected a nonnegative integer operation count\n" );
+  }
+  if ( $operations ) {
+    my $updated = $dbh->do(
+'UPDATE backup_state SET operation_count=operation_count+? WHERE singleton=1',
+      undef, $operations );
+    unless ( $updated == 1 ) {
+      die $self->{errors}
+          ->failure( 'backup_state_invalid', "Missing backup state\n" );
+    }
+  }
+}
+
+sub _read_backup_state ( $self, $dbh ) {
+  my $state = $dbh->selectrow_hashref(
+    q{
+ SELECT operation_count, last_backup_operations, last_backup_epoch, last_backup_id,
+ operation_count - last_backup_operations AS operations_since_backup
+ FROM backup_state WHERE singleton=1} );
+  unless ( $state ) {
+    die $self->{errors}
+        ->failure( 'backup_state_invalid', "Missing backup state\n" );
+  }
+  return $state;
+}
+
+sub backup_state ( $self ) {
+  return $self->{errors}->guard(
+    'backup state',
+    sub {
+      unless ( $self->{dbh} ) {
+        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+      }
+      return $self->_read_backup_state( $self->{dbh} );
+    } );
+}
+
+# Update the live writer only after publishing both files. A restored
+# snapshot predates its own publication, so set its baseline on the stage.
+sub _record_backup ( $self, $dbh, $id, $epoch ) {
+  my $updated = $dbh->do(
+    q{UPDATE backup_state SET
+ last_backup_operations=operation_count,last_backup_epoch=?,last_backup_id=? WHERE singleton=1},
+    undef, $epoch, $id );
+  unless ( $updated == 1 ) {
+    die $self->{errors}
+        ->failure( 'backup_state_invalid', "Missing backup state\n" );
+  }
+}
+
+sub transaction ( $self, $work, %options ) {
   if ( $self->in_transaction ) {
-    return $self->savepoint( $work );
+    return $self->savepoint( $work, %options );
   }
   return $self->{errors}->guard(
     'transaction',
     sub {
       $self->_require_writer;
-      return $self->_transaction( $self->{dbh}, $work );
+      return $self->_transaction( $self->{dbh}, $work, %options );
     } );
 }
 
 # Initialization already has an error boundary and may use a staged handle.
 # Keep one owner for commit, rollback and the original failure.
-sub _transaction ( $self, $dbh, $work ) {
+sub _transaction ( $self, $dbh, $work, %options ) {
   local $self->{transaction_state} = {dbh => $dbh, sequence => 0};
   my $state = $self->{transaction_state};
   my $result;
@@ -420,6 +499,9 @@ sub _transaction ( $self, $dbh, $work ) {
       die "SQLite transaction ended unexpectedly\n";
     }
     if ( $result->{ok} ) {
+      if ( keys %options ) {
+        $self->_record_operations( $dbh, %options );
+      }
       unless ( $dbh->commit ) { die "Commit returned false\n"; }
     }
     1;
@@ -475,7 +557,7 @@ sub _validate_result ( $self, $result ) {
   }
 }
 
-sub savepoint ( $self, $work ) {
+sub savepoint ( $self, $work, %options ) {
   my $state = $self->{transaction_state};
   unless ( $state ) {
     return $self->{errors}->guard(
@@ -496,6 +578,8 @@ sub savepoint ( $self, $work ) {
     $self->_validate_result( $result );
     unless ( $result->{ok} ) {
       $dbh->do( "ROLLBACK TO $name" );
+    } elsif ( keys %options ) {
+      $self->_record_operations( $dbh, %options );
     }
 
     # ROLLBACK TO leaves this savepoint on the SQLite stack.
@@ -921,8 +1005,12 @@ sub initialize ( $self, %options ) {
       }
       $self->{plan} = \@plan;
 
+     # Legacy snapshots can predate accounting even when the target supports it.
+      $self->{supports_backup_state} =
+          @plan >= 2 && $plan[1]{name} eq '0002_backup_state.sql';
+
    # Build new profiles beside the destination. Publish only after verification.
-      my ( $stage, $dbh );
+      my ( $stage, $dbh, $baseline );
       if ( $fresh ) {
         for my $suffix ( qw(-wal -shm -journal) ) {
           if ( -e "$path$suffix" ) {
@@ -1105,6 +1193,12 @@ sub initialize ( $self, %options ) {
                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE );
         } else {
           $stage = $self->_stage_profile( $source, 'restoration' );
+          if (    $metadata
+               && defined $metadata->{backup_id}
+               && defined $metadata->{created} )
+          {
+            $baseline = $metadata;
+          }
           $source->disconnect;
           if (    $metadata
                && $self->_checksum( $restore, 1 ) ne $metadata->{sha256} )
@@ -1192,7 +1286,10 @@ sub initialize ( $self, %options ) {
       }
       if ( $version < @plan ) {
         unless ( $fresh ) {
-          $self->_backup_snapshot;
+          my $safety_copy = $self->_backup_snapshot;
+          if ( $self->{supports_backup_state} && $version < 2 ) {
+            $baseline = $self->_snapshot_metadata( $safety_copy );
+          }
 
           # The safety snapshot may have consumed headroom on this volume.
           $self->_require_profile_space( 'migration', 2 * $migration_base );
@@ -1215,6 +1312,11 @@ sub initialize ( $self, %options ) {
                      $migration->{name},
                      $migration->{checksum} );
             }
+            if ( $baseline && $self->{supports_backup_state} ) {
+              $self->_record_backup( $dbh, $baseline->{backup_id},
+                                     $baseline->{created} );
+              $baseline = undef;
+            }
             $self->_validate( $dbh, 1 );
             if ( defined $migration_base ) {
               my $growth = max( 0, _database_bytes( $dbh ) - $migration_base );
@@ -1224,6 +1326,10 @@ sub initialize ( $self, %options ) {
           } );
       }
       if ( $fresh ) {
+        if ( $baseline && $self->{supports_backup_state} ) {
+          $self->_record_backup( $dbh, $baseline->{backup_id},
+                                 $baseline->{created} );
+        }
         if ( $creating ) {
           $stage = $self->_stage_profile( $dbh, 'creation' );
           $dbh->disconnect;
@@ -1705,6 +1811,17 @@ sub _backup_snapshot ( $self ) {
     my $failure = "$!";
     unlink "$path.json";
     die $errors->failure( 'backup_failed', "Cannot publish backup: $failure" );
+  }
+
+  # A v1 safety copy is published before the scheduling table exists.
+  # On a bookkeeping failure leave the pair intact and the old baseline due.
+  if ( $self->{supports_backup_state} && $verified->{schema_version} >= 2 ) {
+    $self->_transaction(
+      $dbh,
+      sub {
+        $self->_record_backup( $dbh, $backup_id, $seconds );
+        return {ok => 1};
+      } );
   }
 
   # Only previously observed snapshots may be retired. Leave the new

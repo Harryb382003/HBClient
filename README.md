@@ -10,9 +10,19 @@ HBClient::DB reads the profile configuration when constructed. Pass `config_path
 
 `HBClient::Config->new(root => $profile)` reads the same settings independently. Use `$config->get('backup_interval')` to retrieve seconds. Names are case-sensitive. An assignment must appear in its declared section. Duplicate keys, unknown settings or sections, invalid values and missing explicit files are errors. Comments start with # or a semicolon on their own line or after whitespace. Booleans are 0 or 1. Durations use a positive integer followed by s, m, h, d or w. A bare 0 disables an interval or activity trigger. The retry delay must be positive.
 
+### Persistent backup scheduling state
+
+Schema version 2 adds one backup_state row. The backup_state() method returns operation_count, last_backup_operations, last_backup_epoch, last_backup_id and the calculated operations_since_backup. A new profile starts at zero with no previous ID or timestamp. Upgrading from version 1 records the safety snapshot without inventing earlier activity.
+
+Each verified dataset counts once on commit, regardless of child row count. Failed attempts and rejected datasets contribute nothing. An accepted redundant write counts if the caller submitted it. Pass count_operations => 0 on a verified batch of routine statistics. Keep those updates in a separate batch from counted operations.
+
+For ordinary transaction and savepoint calls use operations => N after the callback. The default is zero. Declare only the work belonging to that scope, excluding work already counted in nested scopes. SQLite commits or rolls back the counters with the data. Reads, maintenance and backup bookkeeping add no operations.
+
+Publishing a verified snapshot pair advances the live baseline to the current count and the manifest's epoch and ID. On restoration, the staged copy takes its baseline from the selected managed snapshot. Filesystem publication and the SQLite state update are separate. If bookkeeping fails after publication, the new pair stays on disk, the old baseline remains due and the caller receives an error. A retry can produce an additional backup.
+
 ### Planned scheduling and retention changes
 
-The scheduler options are parsed and validated only. The proposed defaults are 24 hours, 10,000 committed logical datasets and a 15-minute retry delay. Time and activity will trigger independently. Exclude routine download statistics and backup bookkeeping from activity counts and change detection. A failed backup must not reset the counters.
+The automatic scheduler is still pending. The proposed defaults are 24 hours, 10,000 committed logical datasets and a 15-minute retry delay. The interval sets a maximum backup age even when no operations occurred. Activity can trigger an earlier backup.
 
 A future retention reduction will record the change time and count successful verified backups since then. For a reduction from ten to three, wait for three new verified backups, then keep the newest three. The UI may offer an explicit earlier purge. No immediate bulk deletion occurs on configuration load. Existing rotation still retires at most one snapshot per attempt and cannot yet reduce an overfull inventory to a lower target.
 

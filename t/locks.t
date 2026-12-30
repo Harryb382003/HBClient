@@ -89,15 +89,16 @@ for my $options ( {create => 1}, {restore => 'unused'} ) {
   like $@, qr/read-only/, 'read-only prohibits creation or restore';
 }
 my $migrations = tempdir( CLEANUP => 1 );
-copy( 'share/migrations/0001_database.sql', $migrations ) or die $!;
-open my $migration, '>', "$migrations/0002_added.sql" or die $!;
+copy( 'share/migrations/0001_database.sql',     $migrations ) or die $!;
+copy( 'share/migrations/0002_backup_state.sql', $migrations ) or die $!;
+open my $migration, '>', "$migrations/0003_added.sql" or die $!;
 print $migration 'CREATE TABLE added(id INTEGER);';
 close $migration;
 my $upgrade = HBClient::DB->new( root => $root, migrations => $migrations );
 eval { $upgrade->initialize( read_only => 1 ) };
 like $@, qr/requires migration/, 'no implicit reader migrations';
 ok !-d "$root/backups", 'no pre-migration backup from reader';
-is $upgrade->initialize->{schema_version}, 2,
+is $upgrade->initialize->{schema_version}, 3,
     'failed reader releases lock for upgrade';
 $upgrade->close;
 my $unsafe = tempdir( CLEANUP => 1 );

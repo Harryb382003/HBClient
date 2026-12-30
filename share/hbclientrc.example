@@ -37,7 +37,7 @@
 # Durations use whole units. Examples include 30s, 15m, 24h, 1d and 1w.
 # A bare 0 disables a time or activity trigger. Either enabled trigger can win.
 
-# Elapsed time since the last verified backup. Skip an unchanged database.
+# Maximum time between verified backups, even if the client is idle.
 # backup_interval = 24h
 
 # Count committed logical datasets. Routine download statistics, rolled-back
