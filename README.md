@@ -61,6 +61,17 @@ Both verified write methods estimate each pending dataset from its serialized si
 
 A blocked preflight leaves untouched records unattempted. If a check fails during a transaction, the current transaction rolls back and prior commits stand. Use the partial report to decide what to resume. These conservative estimates may refuse work that could fit. They cannot reserve capacity, predict arbitrary SQL expansion or guarantee free space on a separate SQLite temporary volume. Direct transaction callbacks do not automatically receive import estimates.
 
+## Database maintenance
+
+Maintenance runs only on request. Both status methods are available to independent readers. Call them outside active transactions for a current view.
+
+- `$db->database_status` runs a quick integrity check and reports identity, schema, journal mode, logical size, reusable pages, writer ownership, external change status, profile storage and the backup forecast. An unavailable forecast is marked unknown. Use verify for full integrity checking.
+- `$db->maintenance_status` returns the storage assessment for each operation and the writer's SQLite optimization preview. The optimize_candidates field is undef when the preview is unavailable, including on read-only connections. An empty list means SQLite proposed no updates. Reusable bytes count whole free pages, which can also be reused by future inserts.
+- `$db->optimize` asks SQLite to consider all main database tables for planner statistics. Its estimated allowance is one page per table and index plus two pages, doubled for journaling. It checks growth and reserve inside the transaction before commit.
+- `$db->vacuum` rebuilds the main database. It requires twice the logical database size above the reserve and performs full validation before and after. SQLite controls the rebuild transaction. An error during post-validation cannot roll back a completed rebuild. Use explicit primary keys for stable identities since implicit rowids may change.
+
+Both operations require the owning writer outside a transaction. Neither creates or rotates backups. They return before_bytes, after_bytes and reclaimed_bytes based on logical pages. A WAL checkpoint or filesystem behavior can delay physical recovery. The storage probe cannot guarantee temporary space on another volume or prevent concurrent disk use.
+
 ## Backup storage
 
 Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.
