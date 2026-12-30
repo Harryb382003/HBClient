@@ -4,7 +4,7 @@ use feature qw(signatures);
 use Test::More;
 use JSON::PP;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 use HBClient::Errors;
 
 sub records ( $path ) {
@@ -22,7 +22,7 @@ $errors = HBClient::Errors->new(
          recursive   =>
              sub( $event ) { return $errors->report( message => "recursive" ) },
        } );
-my $db = HBClient::DB->new( root => $root, errors => $errors );
+my $db = HBClient::DB::Core->new( root => $root, errors => $errors );
 eval { $db->initialize };
 like $@, qr/Database missing/, 'original error propagates';
 my @primary = records( "$root/logs/errors.log" );
@@ -30,7 +30,7 @@ is scalar @primary,       2,                      'one event and one outcome';
 is $primary[0]{event_id}, $primary[1]{event_id},  'linked outcome';
 is $primary[0]{code},     1003,                   'stable code';
 is $primary[0]{context}{operation}, 'initialize', 'operation context';
-like $primary[0]{source}, qr/DB.pm/, 'source captured';
+like $primary[0]{source}, qr{DB/Core\.pm\z}, 'source captured';
 ok -s "$root/DEV/errors.log",
     "registered condition without a handler reaches DEV";
 my $preview = $errors->report( preview => 1, message => 'unexpected' );
@@ -86,7 +86,7 @@ my $warning = '';
 {
   local *STDERR;
   open STDERR, '>', \$warning or die $!;
-  eval { HBClient::DB->new( root => $blocked )->initialize };
+  eval { HBClient::DB::Core->new( root => $blocked )->initialize };
   like $@, qr/Database missing/, 'logging failure preserves exception';
 }
 like $warning, qr/primary log failed/, 'stderr fallback';
@@ -105,7 +105,7 @@ my $profile = tempdir( CLEANUP => 1 );
   local *DBI::db::rollback =
       sub { $rollback->( $_[0] ); die "simulated rollback failure\n" };
   eval {
-    HBClient::DB->new( root => $profile, migrations => $bad )
+    HBClient::DB::Core->new( root => $profile, migrations => $bad )
         ->initialize( create => 1 );
   };
   like $@, qr/nonexistent/, 'rollback exception cannot replace SQL failure';
@@ -121,7 +121,7 @@ my @isolated = records( "$other/logs/errors.log" );
 is scalar @isolated, 2, 'separate profile has independent log';
 my @other_reports = records( "$other/DEV/errors.log" );
 is scalar @other_reports, 1, "only own diagnostic";
-my $backup_db = HBClient::DB->new( root => $other );
+my $backup_db = HBClient::DB::Core->new( root => $other );
 $backup_db->initialize( create => 1 );
 
 open my $blocker, '>', "$other/backups" or die $!;

@@ -5,12 +5,12 @@ use Test::More;
 use File::Temp qw(tempdir);
 use Digest::SHA;
 use JSON::PP qw(decode_json);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 # Measure real SQLite images. Make the restore source substantially larger
 # so using the blank schema size for both operations would fail the tests.
 my $source_root = tempdir( CLEANUP => 1 );
-my $source      = HBClient::DB->new( root => $source_root );
+my $source      = HBClient::DB::Core->new( root => $source_root );
 my $initial     = $source->initialize( create => 1 );
 my $blank_bytes = -s "$source_root/hbclient.db";
 $source->transaction(
@@ -42,7 +42,7 @@ for my $operation ( qw(creation restoration) ) {
       my @targets;
       my $attempt = 0;
       my $retry   = 0;
-      my $db = HBClient::DB->new(
+      my $db = HBClient::DB::Core->new(
         root            => $root,
         reserve_percent => 3,
         space_probe     => sub ( $target ) {

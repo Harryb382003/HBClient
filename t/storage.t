@@ -4,7 +4,7 @@ use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
 use HBClient::Storage;
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root      = tempdir( CLEANUP => 1 );
 my $directory = "$root/space with blanks";
@@ -115,7 +115,7 @@ for my $bad ( {},
 # The backup forecast can precede creation of the managed backup directory.
 # Once it exists, measure there even if it is a separate mount.
 $capacity = $available = 100000000;
-my $db = HBClient::DB->new( root => $root, space_probe => $probe );
+my $db = HBClient::DB::Core->new( root => $root, space_probe => $probe );
 $db->initialize( create => 1 );
 is $targets[-1], $root, 'initial forecast uses profile';
 my $snapshot = $db->backup;

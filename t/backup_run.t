@@ -3,8 +3,8 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
-use HBClient::Backup;
+use HBClient::DB::Core;
+use HBClient::Scheduler::Backup;
 
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
@@ -26,12 +26,12 @@ my %options = (
     }
     return ( 100000000, $available );
   } );
-my $db = HBClient::DB->new( %options );
+my $db = HBClient::DB::Core->new( %options );
 $db->db_create;
 my $now       = time;
 my $clock     = sub { return $now };
-my $scheduler = HBClient::Backup->new( db => $db, clock => $clock );
-my $other     = HBClient::Backup->new( db => $db, clock => $clock );
+my $scheduler = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
+my $other     = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 $now = $scheduler->status->{baseline_epoch};
 sub inventory { my @files = glob "$root/backups/*.db"; return scalar @files; }
 my $activity = sub {
@@ -85,9 +85,9 @@ is $probes,     $checks, 'no additional capacity checks';
 is inventory(), 3,       'failed attempt published nothing';
 $db->close;
 $available = 100000000;
-$db        = HBClient::DB->new( %options );
+$db        = HBClient::DB::Core->new( %options );
 $db->initialize;
-$scheduler = HBClient::Backup->new( db => $db, clock => $clock );
+$scheduler = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 $now += 29;
 is $scheduler->run->{retry_seconds_remaining}, 1, 'restart respects delay';
 $available = 0;

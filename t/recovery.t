@@ -5,7 +5,7 @@ use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use JSON::PP   qw(decode_json);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 sub contents ( $path ) {
   open my $input, '<:raw', $path or die $!;
@@ -28,7 +28,7 @@ sub damage ( $path ) {
 }
 
 my $root     = tempdir( CLEANUP => 1 );
-my $db       = HBClient::DB->new( root => $root );
+my $db       = HBClient::DB::Core->new( root => $root );
 my $original = $db->db_create;
 my $id       = $original->{database_id};
 like $id, qr/^[0-9a-f]{32}$/, 'create assigns identity';
@@ -51,7 +51,7 @@ for my $file ( $oldest, $middle, $newest ) {
 }
 is scalar( keys %ids ), 3, 'independent backup identities';
 my $target    = tempdir( CLEANUP => 1 );
-my $manual    = HBClient::DB->new( root => $target );
+my $manual    = HBClient::DB::Core->new( root => $target );
 my $untouched = contents( $middle );
 is_deeply $manual->db_restore( $middle, expected_id => $id ), $original,
     'restore selected snapshot';
@@ -70,7 +70,7 @@ is $manual->db_rebuild->{disposition}, 'FAILED',
 my $manual_root = tempdir( CLEANUP => 1 );
 my $loose       = "$manual_root/loose.db";
 copy( $oldest, $loose ) or die $!;
-my $restore = HBClient::DB->new( root => $manual_root );
+my $restore = HBClient::DB::Core->new( root => $manual_root );
 eval { $restore->db_restore( "$loose.missing" ) };
 like $@, qr/Missing backup/, 'missing nominated source fails';
 eval { $restore->db_restore( $middle, expected_id => '0' x 32 ) };
@@ -99,7 +99,7 @@ for my $case (
     my $profile = tempdir( CLEANUP => 1 );
     my $dir     = "$profile/backups";
     mkdir $dir or die $!;
-    my $engine = HBClient::DB->new(
+    my $engine = HBClient::DB::Core->new(
                root        => $profile,
                space_probe =>
                    sub { return ( 100000000, $case eq 'low' ? 0 : 100000000 ); }
@@ -117,7 +117,7 @@ for my $case (
       for my $path ( @copies ) { unlink "$path.json" or die $!; }
     }
     if ( $case eq 'mixed' ) {
-      my $foreign = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+      my $foreign = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
       $foreign->db_create;
       my $foreign_copy = copy_pair( $foreign->backup, $dir );
       $foreign->close;
@@ -161,7 +161,7 @@ subtest 'separate recovery directory' => sub {
   my $older      = copy_pair( $middle, $source_dir );
   my $bad        = copy_pair( $newest, $source_dir );
   damage( $bad );
-  my $engine = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+  my $engine = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
   my $result =
       $engine->db_rebuild( backup_dir => $source_dir, expected_id => $id );
   is $result->{disposition}, 'RESTORED', 'external directory searched';
@@ -174,7 +174,7 @@ subtest 'active source and malformed metadata' => sub {
   my $dir     = "$profile/backups";
   mkdir $dir or die $!;
   my $candidate = copy_pair( $middle, $dir );
-  my $engine    = HBClient::DB->new( root => $profile );
+  my $engine    = HBClient::DB::Core->new( root => $profile );
   damage( "$candidate-wal" );
   is $engine->db_rebuild->{disposition}, 'DEFERRED',
       'uncheckpointed source skipped';
@@ -194,7 +194,7 @@ subtest 'named checksum and early retirement' => sub {
   print {$sum} Digest::SHA::sha256_hex( contents( $file ) ), "\n";
   close $sum or die $!;
   my $available = 100000000;
-  my $engine = HBClient::DB->new(
+  my $engine = HBClient::DB::Core->new(
                          root        => $profile,
                          space_probe => sub { return ( 100000000, $available ) }
   );

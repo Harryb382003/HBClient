@@ -1,13 +1,14 @@
-package HBClient::Backup;
+package HBClient::Scheduler::Backup;
 use v5.40;
 use common::sense;
+
 use feature    qw(signatures isa);
 use List::Util qw(max);
 
 sub new ( $class, %options ) {
   my $db = $options{db};
-  unless ( $db isa HBClient::DB ) {
-    die "Backup scheduling requires an HBClient::DB object\n";
+  unless ( $db isa HBClient::DB::Core ) {
+    die "Backup scheduling requires an HBClient::DB::Core object\n";
   }
   my $config = $options{config};
   if ( defined $config && !( $config isa HBClient::Config ) ) {
@@ -16,6 +17,60 @@ sub new ( $class, %options ) {
   my $clock = $options{clock} // sub { return time; };
   unless ( ref $clock eq 'CODE' ) { die "Expected a clock callback\n"; }
   return bless {db => $db, config => $config, clock => $clock}, $class;
+}
+
+sub due ( $self ) {
+  return $self->status->{due};
+}
+
+# One application tick can publish at most one snapshot, even when both
+# triggers are due. The writer owns the baseline and the shared retry gate.
+sub run ( $self, %options ) {
+  my $ready = delete $options{ready} // 0;
+  if ( keys %options || ref $ready || $ready !~ /\A[01]\z/ ) {
+    die "Expected ready => 0 or 1\n";
+  }
+  my $status = $self->_decision( $ready );
+  unless ( $status->{due} ) { return {%$status, attempted => 0}; }
+
+  my $path    = eval { $self->{db}->backup( clock => $self->{clock} ) };
+  my $failure = $@;
+  if ( defined $path ) {
+    return {
+            disposition => 'COMPLETED',
+            attempted   => 1,
+            reasons     => $status->{reasons},
+            path        => $path};
+  }
+
+  # DB::backup already logged the cause. Do not retry into a suspended
+  # writer or carry a delay over a newly recorded successful baseline.
+  my $current = $self->status;
+  if ( $current->{blocked_by}
+       || ( $current->{last_backup_id} // '' ) ne
+       ( $status->{last_backup_id} // '' ) )
+  {
+    return {
+            disposition => 'FAILED',
+            attempted   => 1,
+            reasons     => $status->{reasons},
+            message     => "$failure",
+            blocked_by  => $current->{blocked_by}};
+  }
+  my $deadline = $current->{checked_epoch} + $status->{backup_retry_interval};
+  my $events   = join ',',
+      grep { $_ eq 'startup' || $_ eq 'import' || $_ eq 'recovery' }
+      @{$status->{reasons}};
+  my $saved = eval { $self->{db}->record_backup_retry( $deadline, $events ) };
+  my $result = {
+                disposition       => 'FAILED',
+                attempted         => 1,
+                reasons           => $status->{reasons},
+                message           => "$failure",
+                retry_after_epoch => $deadline,
+                retry_persisted   => $saved ? 1 : 0};
+  unless ( $saved ) { $result->{retry_error} = "$@"; }
+  return $result;
 }
 
 # A decision never consumes a trigger. Only a published backup with a
@@ -99,59 +154,5 @@ sub _decision ( $self, $ready ) {
           seconds_remaining       => $seconds_remaining,
           overdue_seconds         => $overdue_seconds,
           operations_remaining    => $operations_remaining};
-}
-
-sub due ( $self ) {
-  return $self->status->{due};
-}
-
-# One application tick can publish at most one snapshot, even when both
-# triggers are due. The writer owns the baseline and the shared retry gate.
-sub run ( $self, %options ) {
-  my $ready = delete $options{ready} // 0;
-  if ( keys %options || ref $ready || $ready !~ /\A[01]\z/ ) {
-    die "Expected ready => 0 or 1\n";
-  }
-  my $status = $self->_decision( $ready );
-  unless ( $status->{due} ) { return {%$status, attempted => 0}; }
-
-  my $path    = eval { $self->{db}->backup( clock => $self->{clock} ) };
-  my $failure = $@;
-  if ( defined $path ) {
-    return {
-            disposition => 'COMPLETED',
-            attempted   => 1,
-            reasons     => $status->{reasons},
-            path        => $path};
-  }
-
-  # DB::backup already logged the cause. Do not retry into a suspended
-  # writer or carry a delay over a newly recorded successful baseline.
-  my $current = $self->status;
-  if ( $current->{blocked_by}
-       || ( $current->{last_backup_id} // '' ) ne
-       ( $status->{last_backup_id} // '' ) )
-  {
-    return {
-            disposition => 'FAILED',
-            attempted   => 1,
-            reasons     => $status->{reasons},
-            message     => "$failure",
-            blocked_by  => $current->{blocked_by}};
-  }
-  my $deadline = $current->{checked_epoch} + $status->{backup_retry_interval};
-  my $events   = join ',',
-      grep { $_ eq 'startup' || $_ eq 'import' || $_ eq 'recovery' }
-      @{$status->{reasons}};
-  my $saved = eval { $self->{db}->record_backup_retry( $deadline, $events ) };
-  my $result = {
-                disposition       => 'FAILED',
-                attempted         => 1,
-                reasons           => $status->{reasons},
-                message           => "$failure",
-                retry_after_epoch => $deadline,
-                retry_persisted   => $saved ? 1 : 0};
-  unless ( $saved ) { $result->{retry_error} = "$@"; }
-  return $result;
 }
 1;

@@ -4,12 +4,12 @@ use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 # Use real SQLite snapshots with deterministic free space, never fill a disk.
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
-my $db = HBClient::DB->new(
+my $db = HBClient::DB::Core->new(
                          early_rotation => 0,
                          root           => $root,
                          space_probe => sub { return ( 100000000, $available ) }
@@ -51,7 +51,7 @@ is_deeply $db->backup_status->{backups}, [@paths], 'three newest retained';
 $available = 100000000;
 {
   no warnings 'redefine';
-  local *HBClient::DB::_validate =
+  local *HBClient::DB::Core::_validate =
       sub { die "injected verification failure\n" };
   eval { $db->backup };
   like $@, qr/injected verification/, 'failed verification';
@@ -63,7 +63,7 @@ eval { $db->backup };
 like $@, qr/Cannot determine/, 'failed capacity probe blocks backup';
 $available = 100000000;
 my $foreign = tempdir( CLEANUP => 1 );
-my $other   = HBClient::DB->new( root => $foreign );
+my $other   = HBClient::DB::Core->new( root => $foreign );
 $other->initialize( create => 1 );
 my $foreign_path = "$root/backups/hbclient-20000101-000000-000001.db";
 copy( $other->backup, $foreign_path ) or die $!;
@@ -80,7 +80,7 @@ like $warnings, qr/Not enough space for the next backup/,
 $db->close;
 my $backup_probes = 0;
 my $profile       = tempdir( CLEANUP => 1 );
-my $custom = HBClient::DB->new(
+my $custom = HBClient::DB::Core->new(
   root             => $profile,
   backup_qty       => 1,
   space_multiplier => 2,
@@ -99,11 +99,11 @@ $custom->backup;
 like $warnings, qr/Not enough space/, 'post-backup warning';
 is $custom->backup_status->{warning_bytes}, 5000000 + 2 * $bytes,
     'configuration honored';
-eval { HBClient::DB->new( root => $root, backup_qty => 0 ) };
+eval { HBClient::DB::Core->new( root => $root, backup_qty => 0 ) };
 like $@, qr/Invalid backup settings/, 'zero retention rejected';
 
 # Simulate a large import without changing the migration fixtures.
-my $growth = HBClient::DB->new(
+my $growth = HBClient::DB::Core->new(
                           root        => $root,
                           space_probe => sub { return ( 100000000, 100000000 ) }
 );

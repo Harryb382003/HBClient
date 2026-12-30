@@ -4,12 +4,12 @@ use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root       = tempdir( CLEANUP => 1 );
 my $migrations = tempdir( CLEANUP => 1 );
 copy( 'share/migrations/0001_database.sql', $migrations ) or die $!;
-my $db = HBClient::DB->new( root => $root, migrations => $migrations );
+my $db = HBClient::DB::Core->new( root => $root, migrations => $migrations );
 eval { $db->initialize };
 like $@, qr/Database missing/, 'missing profile is not a new installation';
 my $initial = $db->initialize( create => 1 );
@@ -25,8 +25,9 @@ like $@, qr/Unexpected profile/, 'wrong identity';
 is_deeply $db->initialize, $initial, 'reopen';
 $db->close;
 
-my $other    = tempdir( CLEANUP => 1 );
-my $restored = HBClient::DB->new( root => $other, migrations => $migrations );
+my $other = tempdir( CLEANUP => 1 );
+my $restored =
+    HBClient::DB::Core->new( root => $other, migrations => $migrations );
 eval { $restored->initialize( restore => "$root/missing" ) };
 like $@, qr/Missing backup/, 'missing snapshot';
 ok !-e "$other/hbclient.db", 'no partial profile';
@@ -50,7 +51,8 @@ my @snapshots = glob "$root/backups/*.db";
 is scalar @snapshots, 3, 'automatic snapshots before both upgrade attempts';
 my $old_migrations = tempdir( CLEANUP => 1 );
 copy( "share/migrations/0001_database.sql", $old_migrations ) or die $!;
-my $older = HBClient::DB->new( root => $root, migrations => $old_migrations );
+my $older =
+    HBClient::DB::Core->new( root => $root, migrations => $old_migrations );
 eval { $older->initialize };
 like $@, qr/newer/, 'reject future schema';
 open $sql, '>>', $second or die $!;
@@ -62,7 +64,7 @@ my $damaged = tempdir( CLEANUP => 1 );
 open my $bad, ">", "$damaged/hbclient.db" or die $!;
 print $bad "damaged" x 100;
 close $bad;
-my $invalid = HBClient::DB->new( root => $damaged );
+my $invalid = HBClient::DB::Core->new( root => $damaged );
 eval { $invalid->initialize };
 like $@, qr/not a database/, "damaged database rejected";
 is -s "$damaged/hbclient.db", 700, "damaged file preserved";

@@ -4,11 +4,11 @@ use feature    qw(signatures);
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use Test::More;
-use HBClient::DB;
+use HBClient::DB::Core;
 use IPC::Open2;
 
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root );
+my $db   = HBClient::DB::Core->new( root => $root );
 eval { $db->initialize( read_only => 1 ) };
 like $@, qr/Database missing/, 'reader cannot initialize a missing database';
 ok !-e "$root/hbclient.lock", 'reader did not create writer lock';
@@ -20,9 +20,9 @@ $db->close;
 my $program = q{
  use v5.40;
  use common::sense;
- use HBClient::DB;
+ use HBClient::DB::Core;
  $|=1;
- my $owner=HBClient::DB->new(root=>$ARGV[0],space_probe=>sub {
+ my $owner=HBClient::DB::Core->new(root=>$ARGV[0],space_probe=>sub {
  say "initializing";
  scalar <STDIN>;
  return (100000000,100000000);
@@ -44,7 +44,7 @@ eval { $db->initialize };
 like $@, qr/application lock/, 'second process cannot take writer ownership';
 is_deeply $db->initialize( read_only => 1 ), $initial,
     'reader alongside writer';
-my $reader = HBClient::DB->new( root => $root );
+my $reader = HBClient::DB::Core->new( root => $root );
 is_deeply $reader->initialize( read_only => 1 ), $initial, 'multiple readers';
 is_deeply $reader->verify, $initial, 'independent verification';
 is $reader->{dbh}->selectrow_array( 'PRAGMA query_only' ), 1,
@@ -67,7 +67,7 @@ is $called, 0, 'no write callbacks ran';
 eval { $reader->backup };
 like $@, qr/read-only/, 'reader cannot rotate backups';
 ok !-d "$root/backups", 'no snapshots created';
-my $other = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+my $other = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
 ok $other->initialize( create => 1 ), 'independent profile may open';
 $other->close;
 kill 'KILL', $pid;
@@ -76,7 +76,7 @@ is $? & 127, 9, 'owner killed without closing';
 $db->close;
 is_deeply $db->initialize, $initial,
     'OS releases ownership despite surviving lock file and reader';
-my $second = HBClient::DB->new( root => $root );
+my $second = HBClient::DB::Core->new( root => $root );
 eval { $second->initialize };
 like $@, qr/application lock/, 'same process second object refused';
 $db->close;
@@ -97,7 +97,8 @@ copy( 'share/migrations/0005_backup_retention.sql', $migrations ) or die $!;
 open my $migration, '>', "$migrations/0006_added.sql" or die $!;
 print $migration 'CREATE TABLE added(id INTEGER);';
 close $migration;
-my $upgrade = HBClient::DB->new( root => $root, migrations => $migrations );
+my $upgrade =
+    HBClient::DB::Core->new( root => $root, migrations => $migrations );
 eval { $upgrade->initialize( read_only => 1 ) };
 like $@, qr/requires migration/, 'no implicit reader migrations';
 ok !-d "$root/backups", 'no pre-migration backup from reader';
@@ -106,6 +107,6 @@ is $upgrade->initialize->{schema_version}, 6,
 $upgrade->close;
 my $unsafe = tempdir( CLEANUP => 1 );
 symlink "$root/hbclient.lock", "$unsafe/hbclient.lock" or die $!;
-eval { HBClient::DB->new( root => $unsafe )->initialize( create => 1 ) };
+eval { HBClient::DB::Core->new( root => $unsafe )->initialize( create => 1 ) };
 like $@, qr/Cannot open application lock/, 'refuse symlink lock';
 done_testing;

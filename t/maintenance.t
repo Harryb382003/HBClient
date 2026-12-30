@@ -3,7 +3,7 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $capacity = 100000000;
 my $reserve  = 3000000;
@@ -12,7 +12,7 @@ for my $operation ( qw(optimize vacuum) ) {
     my $root      = tempdir( CLEANUP => 1 );
     my $available = $capacity;
     my $drop      = 0;
-    my $db = HBClient::DB->new(
+    my $db = HBClient::DB::Core->new(
       root            => $root,
       reserve_percent => 3,
       space_probe     => sub ( $path ) {
@@ -49,7 +49,7 @@ q{INSERT INTO items VALUES(42,'retained',zeroblob(100)),(57,'discard',zeroblob(5
     cmp_ok $plan->{reusable_bytes}, '>', 400000, 'deleted pages measured';
     ok scalar( grep {/items/} @{$plan->{optimize_candidates}} ),
         'preview identifies missing statistics';
-    my $reader = HBClient::DB->new( root => $root );
+    my $reader = HBClient::DB::Core->new( root => $root );
     $reader->initialize( read_only => 1 );
     ok !$reader->database_status->{writer_owned}, 'reader does not own writer';
     my $inspection = $reader->maintenance_status;
@@ -134,7 +134,7 @@ q{INSERT INTO items VALUES(42,'retained',zeroblob(100)),(57,'discard',zeroblob(5
 }
 subtest 'logical sizes include WAL pages' => sub {
   my $root    = tempdir( CLEANUP => 1 );
-  my $db      = HBClient::DB->new( root => $root );
+  my $db      = HBClient::DB::Core->new( root => $root );
   my $initial = $db->initialize( create => 1 );
   $db->close;
 

@@ -5,12 +5,12 @@ use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use POSIX      ();
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root   = tempdir( CLEANUP => 1 );
 my $path   = "$root/hbclient.db";
 my $sum    = "$path.sha256";
-my $db     = HBClient::DB->new( root => $root );
+my $db     = HBClient::DB::Core->new( root => $root );
 my $status = $db->initialize( create => 1 );
 $db->transaction(
   sub {
@@ -26,7 +26,7 @@ is scalar <$checksum>,
     'published digest matches closed profile';
 close $input;
 close $checksum;
-my $reader = HBClient::DB->new( root => $root );
+my $reader = HBClient::DB::Core->new( root => $root );
 is_deeply $reader->initialize( read_only => 1 ), $status, 'reader allowed';
 $reader->close;
 ok -f $sum, 'reader preserves marker';
@@ -51,8 +51,8 @@ ok !-e $sum, 'no stale digest';
 my @checks;
 {
   no warnings 'redefine';
-  my $validate = HBClient::DB->can( '_validate' );
-  local *HBClient::DB::_validate = sub ( $self, $handle, $full = 0 ) {
+  my $validate = HBClient::DB::Core->can( '_validate' );
+  local *HBClient::DB::Core::_validate = sub ( $self, $handle, $full = 0 ) {
     push @checks, $full;
     return $validate->( $self, $handle, $full );
   };
@@ -77,7 +77,7 @@ $reader->close;
 for my $action ( qw(poll transaction backup close replace) ) {
   my $profile = tempdir( CLEANUP => 1 );
   my $file    = "$profile/hbclient.db";
-  my $engine  = HBClient::DB->new( root => $profile );
+  my $engine  = HBClient::DB::Core->new( root => $profile );
   $engine->initialize( create => 1 );
   my $external =
       DBI->connect( "dbi:SQLite:dbname=$file", '', '', {RaiseError => 1} );
@@ -122,7 +122,7 @@ for my $action ( qw(poll transaction backup close replace) ) {
 }
 
 my $wal    = tempdir( CLEANUP => 1 );
-my $engine = HBClient::DB->new( root => $wal );
+my $engine = HBClient::DB::Core->new( root => $wal );
 $engine->initialize( create => 1 );
 $engine->close;
 

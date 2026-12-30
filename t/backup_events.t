@@ -3,8 +3,8 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
-use HBClient::Backup;
+use HBClient::DB::Core;
+use HBClient::Scheduler::Backup;
 
 my $now       = time;
 my $clock     = sub { return $now };
@@ -16,9 +16,9 @@ my %settings = (
                  sql_batch_size        => 1,
                  space_probe => sub { return ( 100000000, $available ) } );
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root, %settings );
+my $db   = HBClient::DB::Core->new( root => $root, %settings );
 $db->db_create;
-my $scheduler = HBClient::Backup->new( db => $db, clock => $clock );
+my $scheduler = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 ok !$scheduler->run->{attempted}, 'open alone does not signal readiness';
 $db->transaction(
   sub {
@@ -29,7 +29,7 @@ $db->transaction(
 my $startup = $scheduler->run( ready => 1 );
 is_deeply $startup->{reasons}, ['startup'], 'startup independently enabled';
 ok -f $startup->{path}, 'startup snapshot published';
-my $other = HBClient::Backup->new( db => $db, clock => $clock );
+my $other = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 ok !$other->run( ready => 1 )->{attempted}, 'ready once per writer session';
 $db->close;
 $db->initialize;
@@ -78,12 +78,12 @@ ok -f $import->{path},        'post-import snapshot';
 ok !$other->run->{attempted}, 'import consumed once';
 $db->close;
 
-my $restored = HBClient::DB->new( root => tempdir( CLEANUP => 1 ),
-                                  %settings, backup_operations => 1 );
+my $restored = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ),
+                                        %settings, backup_operations => 1 );
 $restored->db_restore( $import->{path} );
 is scalar $restored->{dbh}->selectrow_array( "SELECT sum(n) FROM items" ), 44,
     'snapshot includes final import contents';
-my $after = HBClient::Backup->new( db => $restored );
+my $after = HBClient::Scheduler::Backup->new( db => $restored );
 $restored->transaction(
   sub {
     $restored->{dbh}->do( 'UPDATE items SET n=10' );
@@ -98,35 +98,36 @@ is_deeply $recovery->{reasons}, [qw(operations startup recovery)],
 ok -f $recovery->{path},                    'post-recovery snapshot';
 ok !$after->run( ready => 1 )->{attempted}, 'no repeated recovery backup';
 $restored->close;
-my $disabled = HBClient::DB->new(
-                                  root => tempdir( CLEANUP => 1 ),
-                                  %settings,
-                                  backup_on_startup     => 0,
-                                  backup_after_recovery => 0,
-                                  backup_after_import   => 0 );
+my $disabled = HBClient::DB::Core->new(
+                                        root => tempdir( CLEANUP => 1 ),
+                                        %settings,
+                                        backup_on_startup     => 0,
+                                        backup_after_recovery => 0,
+                                        backup_after_import   => 0 );
 $disabled->db_restore( $recovery->{path} );
 $dbh = $disabled->{dbh};
 is scalar $dbh->selectrow_array( 'SELECT sum(n) FROM items' ), 30,
     'recovery snapshot contains reconciliation';
-my $disabled_scheduler = HBClient::Backup->new( db => $disabled );
+my $disabled_scheduler = HBClient::Scheduler::Backup->new( db => $disabled );
 ok !$disabled_scheduler->run( ready => 1 )->{attempted},
     'recovery and startup disabled';
 $disabled->verified_batches( \%records, %callbacks, bulk_import => 1 );
 ok !$disabled_scheduler->run->{attempted}, 'import disabled';
 $disabled->close;
-my $rebuilt = HBClient::DB->new( root => tempdir( CLEANUP => 1 ),
-                                 %settings, backup_on_startup => 0 );
+my $rebuilt = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ),
+                                       %settings, backup_on_startup => 0 );
 is $rebuilt->db_rebuild( backup_dir => "$root/backups" )->{disposition},
     'RESTORED', 'rebuild from inventory';
-my $rebuilt_scheduler = HBClient::Backup->new( db => $rebuilt );
+my $rebuilt_scheduler = HBClient::Scheduler::Backup->new( db => $rebuilt );
 is_deeply $rebuilt_scheduler->run( ready => 1 )->{reasons}, ['recovery'],
     'recovery without startup';
 $rebuilt->close;
 
-$db = HBClient::DB->new( root => $root, %settings, backup_on_startup => 0 );
+$db = HBClient::DB::Core->new( root => $root,
+                               %settings, backup_on_startup => 0 );
 $db->initialize;
 $dbh       = $db->{dbh};
-$scheduler = HBClient::Backup->new( db => $db, clock => $clock );
+$scheduler = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 ok !$scheduler->run( ready => 1 )->{attempted}, 'startup disabled';
 $db->verified_batches( \%records, %callbacks, bulk_import => 1 );
 $available = 0;

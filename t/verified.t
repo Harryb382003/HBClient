@@ -4,9 +4,9 @@ use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
 use JSON::PP;
-use HBClient::DB;
+use HBClient::DB::Core;
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root );
+my $db   = HBClient::DB::Core->new( root => $root );
 $db->initialize( create => 1 );
 my $dbh = $db->{dbh};
 $dbh->do( 'CREATE TABLE items (ih TEXT PRIMARY KEY, name TEXT)' );
@@ -130,7 +130,7 @@ my $errors = HBClient::Errors->new(
       return {};
     }
   } );
-$db = HBClient::DB->new( root => $root, errors => $errors );
+$db = HBClient::DB::Core->new( root => $root, errors => $errors );
 $db->initialize;
 $dbh  = $db->{dbh};
 $mode = 'partial';

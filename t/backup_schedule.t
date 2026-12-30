@@ -3,22 +3,22 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 use HBClient::Config;
-use HBClient::Backup;
+use HBClient::Scheduler::Backup;
 
 my $root = tempdir( CLEANUP => 1 );
 open my $config, '>', "$root/.hbclientrc" or die $!;
 print {$config} "[backup]\nbackup_interval=1h\nbackup_operations=3\n";
 close $config;
 my $available = 100000000;
-my $db = HBClient::DB->new(
+my $db = HBClient::DB::Core->new(
                         root        => $root,
                         space_probe => sub { return ( 100000000, $available ); }
 );
 my $now       = 0;
 my $clock     = sub { return $now; };
-my $scheduler = HBClient::Backup->new( db => $db, clock => $clock );
+my $scheduler = HBClient::Scheduler::Backup->new( db => $db, clock => $clock );
 eval { $scheduler->status };
 like $@, qr/Database closed/, 'closed writer rejected';
 $db->db_create;
@@ -65,22 +65,24 @@ is_deeply $db->backup_state, $baseline,
     'decisions leave persistent state alone';
 is $db->backup_status->{count}, 1, 'no implicit backup execution';
 
-my $disabled = HBClient::Backup->new(
+my $disabled =
+    HBClient::Scheduler::Backup->new(
        db     => $db,
        clock  => $clock,
        config =>
            HBClient::Config->new( backup_interval => 0, backup_operations => 0 )
-);
-my $time_only = HBClient::Backup->new(
-                                       db     => $db,
-                                       clock  => $clock,
-                                       config =>
-                                           HBClient::Config->new(
+    );
+my $time_only =
+    HBClient::Scheduler::Backup->new(
+                                      db     => $db,
+                                      clock  => $clock,
+                                      config =>
+                                          HBClient::Config->new(
                                                         backup_interval => '1h',
                                                         backup_operations => 0
-                                           ) );
+                                          ) );
 my $activity_only =
-    HBClient::Backup->new(
+    HBClient::Scheduler::Backup->new(
        db     => $db,
        clock  => $clock,
        config =>
@@ -162,10 +164,11 @@ is $scheduler->status->{seconds_remaining},    3600, 'success resets time';
 is $scheduler->status->{operations_remaining}, 3,    'success resets activity';
 ok !$scheduler->due, 'both causes cleared';
 
-my $reader = HBClient::DB->new( root => $root );
+my $reader = HBClient::DB::Core->new( root => $root );
 $reader->initialize( read_only => 1 );
 $now += 3600;
-my $observer = HBClient::Backup->new( db => $reader, clock => $clock );
+my $observer =
+    HBClient::Scheduler::Backup->new( db => $reader, clock => $clock );
 is $observer->status->{blocked_by}, 'read_only',
     'independent reader cannot schedule writes';
 ok !$observer->due, 'read-only never requests execution';
@@ -179,11 +182,12 @@ like $@, qr/External database modification/, 'external edit detected';
 is $scheduler->status->{disposition}, 'SUSPENDED', 'review blocks decisions';
 ok !$scheduler->due, 'incident overrides overdue interval';
 $db->close;
-my $default_db = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+my $default_db = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
 $default_db->db_create;
 $default_db->backup;
-my $start    = $default_db->backup_state->{last_backup_epoch};
-my $defaults = HBClient::Backup->new( db => $default_db, clock => $clock );
+my $start = $default_db->backup_state->{last_backup_epoch};
+my $defaults =
+    HBClient::Scheduler::Backup->new( db => $default_db, clock => $clock );
 $now = $start + 86399;
 ok !$defaults->due, 'default interval waits until a full day has elapsed';
 ++$now;
@@ -207,7 +211,7 @@ $default_db->transaction(
   operations => 1 );
 is_deeply $defaults->status->{reasons}, ['operations'],
     'default threshold reached before interval';
-my $live = HBClient::Backup->new( db => $default_db );
+my $live = HBClient::Scheduler::Backup->new( db => $default_db );
 ok $live->due, 'default system clock works with real committed activity';
 $default_db->close;
 done_testing;

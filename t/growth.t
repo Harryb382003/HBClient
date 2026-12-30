@@ -4,7 +4,7 @@ use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $capacity   = 100000000;
 my $reserve    = 2000000;
@@ -23,13 +23,13 @@ for my $case (
 {
   subtest "migration $case" => sub {
     my $root     = tempdir( CLEANUP => 1 );
-    my $original = HBClient::DB->new( root => $root );
+    my $original = HBClient::DB::Core->new( root => $root );
     my $initial  = $original->initialize( create => 1 );
     $original->close;
     my $bytes  = -s "$root/hbclient.db";
     my $probes = 0;
     my $retry  = 0;
-    my $db = HBClient::DB->new(
+    my $db = HBClient::DB::Core->new(
       root        => $root,
       migrations  => $migrations,
       space_probe => sub ( $target ) {
@@ -83,13 +83,13 @@ for my $case (
 
 my $root = tempdir( CLEANUP => 1 );
 subtest 'restoring an older schema' => sub {
-  my $old      = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+  my $old      = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
   my $status   = $old->initialize( create => 1 );
   my $snapshot = $old->backup;
   $old->close;
   my $available = $reserve + ( -s $snapshot );
   my $target    = tempdir( CLEANUP => 1 );
-  my $restore = HBClient::DB->new(
+  my $restore = HBClient::DB::Core->new(
                         root        => $target,
                         migrations  => $migrations,
                         space_probe => sub { return ( $capacity, $available ); }
@@ -109,7 +109,7 @@ subtest 'restoring an older schema' => sub {
 };
 my ( $mode, $probes, $writes ) = ( 'normal', 0, 0 );
 my $required;
-my $db = HBClient::DB->new(
+my $db = HBClient::DB::Core->new(
   root           => $root,
   sql_batch_size => 2,
   space_probe    => sub ( $target ) {

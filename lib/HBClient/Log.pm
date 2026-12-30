@@ -1,18 +1,24 @@
 package HBClient::Log;
 use v5.40;
 use common::sense;
+
+use Fcntl          qw( :DEFAULT :flock O_NOFOLLOW );
 use feature        qw( signatures );
 use File::Basename qw( dirname );
 use File::Spec;
-use Fcntl       qw( :DEFAULT :flock O_NOFOLLOW );
 use JSON::PP    ();
 use Time::HiRes ();
 
 my $sequence = 0;
 
-sub event_id () {
-  my ( $sec, $us ) = Time::HiRes::gettimeofday();
-  return sprintf '%d-%06d-%d-%d', $sec, $us, $$, ++$sequence;
+sub new ( $class, %options ) {
+  my $limit = $options{max_bytes} // 10485760;
+  unless ( $limit =~ /\A[1-9][0-9]*\z/ ) { die "Invalid log size\n"; }
+  my $root = $options{root};
+  if   ( defined $root && -d $root ) { $root = File::Spec->rel2abs( $root ) }
+  else                               { $root = undef }
+  return bless {root => $root, limit => $limit, seen => {}, order => []},
+      $class;
 }
 
 # Never serialize request objects, exception objects, environment or call arguments.
@@ -44,14 +50,9 @@ sub context ( %fields ) {
   return \%safe;
 }
 
-sub new ( $class, %options ) {
-  my $limit = $options{max_bytes} // 10485760;
-  unless ( $limit =~ /\A[1-9][0-9]*\z/ ) { die "Invalid log size\n"; }
-  my $root = $options{root};
-  if   ( defined $root && -d $root ) { $root = File::Spec->rel2abs( $root ) }
-  else                               { $root = undef }
-  return bless {root => $root, limit => $limit, seen => {}, order => []},
-      $class;
+sub event_id () {
+  my ( $sec, $us ) = Time::HiRes::gettimeofday();
+  return sprintf '%d-%06d-%d-%d', $sec, $us, $$, ++$sequence;
 }
 
 # Only sample when requested. Paired event and outcome records always persist.

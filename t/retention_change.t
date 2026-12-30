@@ -4,8 +4,8 @@ use feature qw(signatures);
 use Test::More;
 use File::Copy qw(copy);
 use File::Temp qw(tempdir);
-use HBClient::DB;
-use HBClient::Backup;
+use HBClient::DB::Core;
+use HBClient::Scheduler::Backup;
 
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
@@ -13,7 +13,7 @@ my $writer    = sub ( $qty ) {
   open my $config, '>', "$root/.hbclientrc" or die $!;
   print {$config} "[backup]\nbackup_qty=$qty\nearly_rotation=0\n";
   close $config or die $!;
-  my $db = HBClient::DB->new(
+  my $db = HBClient::DB::Core->new(
                          root        => $root,
                          space_probe => sub { return ( 100000000, $available ) }
   );
@@ -41,7 +41,8 @@ ok $status->{retention}{deferred}, 'purge pending';
 my $epoch = $status->{retention}{changed_epoch};
 ok $epoch && $epoch <= time, 'change timestamp';
 my @new;
-push @new, HBClient::Backup->new( db => $db )->run( ready => 1 )->{path};
+push @new,
+    HBClient::Scheduler::Backup->new( db => $db )->run( ready => 1 )->{path};
 is $db->backup_status->{count}, 11, 'startup backup counts without purging';
 $available = 0;
 eval { $db->backup };
@@ -98,14 +99,14 @@ my $migrations = tempdir( CLEANUP => 1 );
 for my $file ( glob 'share/migrations/000[1-4]_*.sql' ) {
   copy( $file, $migrations ) or die $!;
 }
-$db = HBClient::DB->new(
-                         root       => $legacy,
-                         migrations => $migrations,
-                         backup_qty => 4 );
+$db = HBClient::DB::Core->new(
+                               root       => $legacy,
+                               migrations => $migrations,
+                               backup_qty => 4 );
 $db->db_create;
 my @legacy_paths = map { $db->backup } 1 .. 4;
 $db->close;
-$db = HBClient::DB->new( root => $legacy, backup_qty => 2 );
+$db = HBClient::DB::Core->new( root => $legacy, backup_qty => 2 );
 $db->initialize;
 is $db->backup_status->{count}, 5,
     'migration keeps four originals and safety copy';
@@ -134,18 +135,18 @@ my $probe = sub {
   if ( defined $oldest && !-e $oldest ) { return ( 100000000, 100000000 ); }
   return ( 100000000, $available );
 };
-$db = HBClient::DB->new(
-                         root        => $limited,
-                         backup_qty  => 4,
-                         space_probe => $probe );
+$db = HBClient::DB::Core->new(
+                               root        => $limited,
+                               backup_qty  => 4,
+                               space_probe => $probe );
 $db->db_create;
 my @originals = map { $db->backup } 1 .. 4;
 $oldest = $originals[0];
 $db->close;
-$db = HBClient::DB->new(
-                         root        => $limited,
-                         backup_qty  => 3,
-                         space_probe => $probe );
+$db = HBClient::DB::Core->new(
+                               root        => $limited,
+                               backup_qty  => 3,
+                               space_probe => $probe );
 $db->initialize;
 my @saved = map { $db->backup } 1 .. 2;
 $available = $db->backup_status->{execution_bytes} - 1;

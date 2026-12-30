@@ -1,7 +1,7 @@
 use v5.40;
 use common::sense;
 use feature qw(signatures);
-use HBClient::DB;
+use HBClient::DB::Core;
 use File::Spec;
 use File::Temp;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
@@ -25,7 +25,7 @@ for my $round ( 1 .. 3 ) {
   for my $job ( shuffle @jobs ) {
     my ( $size, $files, $mode ) = @$job;
     my $tmp = File::Temp->newdir( DIR => ( $ARGV[0] // File::Spec->tmpdir ) );
-    my $db  = HBClient::DB->new( root => "$tmp" );
+    my $db  = HBClient::DB::Core->new( root => "$tmp" );
     $db->initialize( create => 1 );
     my $dbh = $db->{dbh};
     state $first = 1;

@@ -3,7 +3,7 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 # Measure the actual number of snapshots at each simulated capacity probe.
 # The first probe after retirement must see the survivors before publication.
@@ -21,7 +21,7 @@ for my $case (
     my %options = ( backup_qty => $count );
     if ( $case eq 'disabled' ) { $options{early_rotation}   = 0 }
     if ( $case eq 'higher' )   { $options{minimum_retained} = 3 }
-    my $db = HBClient::DB->new(
+    my $db = HBClient::DB::Core->new(
       root => $root,
       %options,
       space_probe => sub {

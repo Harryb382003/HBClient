@@ -4,7 +4,7 @@ use common::sense;
 use feature qw(signatures);
 use FindBin qw($RealBin);
 use lib "$RealBin/../../lib";
-use HBClient::DB;
+use HBClient::DB::Core;
 use File::Temp;
 use List::Util  qw(shuffle);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
@@ -101,7 +101,7 @@ my $root;
 my $plain_elapsed;
 for my $mode ( qw(plain verified) ) {
   $root = File::Temp->newdir();
-  my $db = HBClient::DB->new( root => "$root" );
+  my $db = HBClient::DB::Core->new( root => "$root" );
   $db->initialize( create => 1 );
   my $dbh = $db->{dbh};
   $dbh->do(
@@ -245,7 +245,7 @@ for my $mode ( qw(plain verified) ) {
 my $pid = fork;
 unless ( defined $pid ) { die "fork failed: $!" }
 unless ( $pid ) {
-  my $child = HBClient::DB->new( root => "$root" );
+  my $child = HBClient::DB::Core->new( root => "$root" );
   $child->initialize;
   $child->transaction(
     sub {
@@ -256,7 +256,7 @@ unless ( $pid ) {
 }
 waitpid( $pid, 0 );
 is $?, 42 << 8, 'writer exited before commit';
-my $db = HBClient::DB->new( root => "$root" );
+my $db = HBClient::DB::Core->new( root => "$root" );
 $db->initialize;
 my $other = DBI->connect( "dbi:SQLite:dbname=$root/hbclient.db",
                           '', '', {RaiseError => 1, PrintError => 0} );
@@ -280,11 +280,11 @@ for ( 1 .. 64 ) {
   $expected = {next => $expected};
   $actual   = {next => $actual, extra => 42};
 }
-is HBClient::DB::_difference( $expected, $actual, 'root' ), undef,
+is HBClient::DB::Core::_difference( $expected, $actual, 'root' ), undef,
     '64 nested hashes with extra fields';
 my $leaf = $actual;
 for ( 1 .. 63 ) { $leaf = $leaf->{next} }
 $leaf->{next} = 0;
-like HBClient::DB::_difference( $expected, $actual, 'root' ),
+like HBClient::DB::Core::_difference( $expected, $actual, 'root' ),
     qr/value differs/, 'nested undef versus zero';
 done_testing;

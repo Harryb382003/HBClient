@@ -5,7 +5,7 @@ use Test::More;
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use HBClient::Config;
-use HBClient::DB;
+use HBClient::DB::Core;
 use HBClient::Utils qw(duration_seconds);
 
 my $root = tempdir( CLEANUP => 1 );
@@ -107,7 +107,7 @@ for my $bad_path ( "$root/missing", $root ) {
   eval { HBClient::Config->new( config_path => $bad_path ) };
   like $@, qr/Cannot read configuration/, 'invalid explicit path';
 }
-my $db = HBClient::DB->new(
+my $db = HBClient::DB::Core->new(
                          root        => $root,
                          space_probe => sub { return ( 100000000, 100000000 ); }
 );
@@ -138,7 +138,7 @@ my @snapshots = map { $db->backup } 1 .. 3;
 is $db->backup_status->{count}, 2, 'configured rotation works';
 ok !-e $snapshots[0] && !-e "$snapshots[0].json", 'oldest pair retired';
 $db->close;
-$db = HBClient::DB->new(
+$db = HBClient::DB::Core->new(
                          root            => $root,
                          backup_qty      => 1,
                          reserve_percent => 1,
@@ -175,7 +175,7 @@ for my $bad (
       'diagnostic identifies configuration location';
   like $error, $bad->[1], 'invalid file rejected even with override';
 }
-eval { HBClient::DB->new( root => $root ) };
+eval { HBClient::DB::Core->new( root => $root ) };
 like $@, qr/line 2.*sql_batch_size='1.5'/,
     'DB error identifies bad setting and value';
 open my $log, '<', "$root/logs/errors.log" or die $!;

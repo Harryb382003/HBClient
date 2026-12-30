@@ -1,12 +1,14 @@
 package HBClient::Storage;
 use v5.40;
 use common::sense;
+
+use Errno   qw(EACCES EPERM);
 use feature qw(signatures);
 use File::Spec;
-use HBClient::Config;
 use List::Util qw(max);
 use POSIX      qw(ceil);
-use Errno      qw(EACCES EPERM);
+
+use HBClient::Config;
 
 sub new ( $class, %options ) {
   my $config = delete $options{config};
@@ -31,6 +33,41 @@ sub new ( $class, %options ) {
              reserve_percent => $config->get( 'reserve_percent' ),
              space_probe     => $options{space_probe}
       }, $class;
+}
+
+# Forecast is total anticipated demand, including the immediate operation.
+# Raw free space must cover the reserve even if required is zero.
+sub assess ( $self, %options ) {
+  my $required    = $options{required};
+  my $anticipated = $options{anticipated} // $required;
+  for my $bytes ( $required, $anticipated ) {
+    unless ( defined $bytes && !ref $bytes && $bytes =~ /\A[0-9]+\z/ ) {
+      die "Expected a nonnegative byte count\n";
+    }
+  }
+  if ( $anticipated < $required ) {
+    die "Forecast below immediate requirement\n";
+  }
+  my $status = $self->status( %options );
+  $status->{required_bytes}    = $required;
+  $status->{anticipated_bytes} = $anticipated;
+  $status->{allowed}           = 0;
+  unless ( $status->{disposition} eq 'NORMAL' ) { return $status; }
+  my $available = $status->{available_bytes};
+  my $execution = $status->{reserve_bytes} + $required;
+  my $warning   = $status->{reserve_bytes} + $anticipated;
+  $status->{execution_bytes}          = $execution;
+  $status->{warning_bytes}            = $warning;
+  $status->{shortfall_bytes}          = max( 0, $execution - $available );
+  $status->{forecast_shortfall_bytes} = max( 0, $warning - $available );
+
+  if ( $available < $execution ) {
+    $status->{disposition} = 'INSUFFICIENT_SPACE';
+  } else {
+    $status->{allowed} = 1;
+    if ( $available < $warning ) { $status->{disposition} = 'WARNING'; }
+  }
+  return $status;
 }
 
 # Only measure the exact destination. A missing directory does not establish
@@ -103,40 +140,5 @@ sub status ( $self, %options ) {
           available_bytes => $available,
           reserve_bytes   => $reserve,
           usable_bytes    => max( 0, $available - $reserve )};
-}
-
-# Forecast is total anticipated demand, including the immediate operation.
-# Raw free space must cover the reserve even if required is zero.
-sub assess ( $self, %options ) {
-  my $required    = $options{required};
-  my $anticipated = $options{anticipated} // $required;
-  for my $bytes ( $required, $anticipated ) {
-    unless ( defined $bytes && !ref $bytes && $bytes =~ /\A[0-9]+\z/ ) {
-      die "Expected a nonnegative byte count\n";
-    }
-  }
-  if ( $anticipated < $required ) {
-    die "Forecast below immediate requirement\n";
-  }
-  my $status = $self->status( %options );
-  $status->{required_bytes}    = $required;
-  $status->{anticipated_bytes} = $anticipated;
-  $status->{allowed}           = 0;
-  unless ( $status->{disposition} eq 'NORMAL' ) { return $status; }
-  my $available = $status->{available_bytes};
-  my $execution = $status->{reserve_bytes} + $required;
-  my $warning   = $status->{reserve_bytes} + $anticipated;
-  $status->{execution_bytes}          = $execution;
-  $status->{warning_bytes}            = $warning;
-  $status->{shortfall_bytes}          = max( 0, $execution - $available );
-  $status->{forecast_shortfall_bytes} = max( 0, $warning - $available );
-
-  if ( $available < $execution ) {
-    $status->{disposition} = 'INSUFFICIENT_SPACE';
-  } else {
-    $status->{allowed} = 1;
-    if ( $available < $warning ) { $status->{disposition} = 'WARNING'; }
-  }
-  return $status;
 }
 1;

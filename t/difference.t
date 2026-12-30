@@ -3,7 +3,7 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my @cases = (
               [
@@ -40,27 +40,28 @@ my @cases = (
               ], );
 for my $case ( @cases ) {
   my ( $label, $expected, $actual, $error ) = @$case;
-  is HBClient::DB::_difference( $expected, $actual, 'record' ),
+  is HBClient::DB::Core::_difference( $expected, $actual, 'record' ),
       defined $error ? "record.$error" : undef, $label;
-  is HBClient::DB::_difference(
-                                {metadata => {file => $expected}},
-                                {
-                                 hbid     => 1,
-                                 metadata => {tracker => 'A', file => $actual}
-                                },
-                                'record'
+  is HBClient::DB::Core::_difference(
+                                      {metadata => {file => $expected}},
+                                      {
+                                       hbid     => 1,
+                                       metadata =>
+                                           {tracker => 'A', file => $actual}
+                                      },
+                                      'record'
       ),
       defined $error ? "record.metadata.file.$error" : undef, "nested $label";
 }
-is HBClient::DB::_difference( [ {size => 0} ],
-                              [ {size => 0, name => 'extra'} ], 'files' ),
+is HBClient::DB::Core::_difference( [ {size => 0} ],
+                                    [ {size => 0, name => 'extra'} ], 'files' ),
     undef, 'hash inside array';
-like HBClient::DB::_difference( [0], [ 0, 1 ], 'files' ), qr/expected 1/,
+like HBClient::DB::Core::_difference( [0], [ 0, 1 ], 'files' ), qr/expected 1/,
     'array length remains exact';
 
 # Read the complete row after updating only the submitted column.
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root );
+my $db   = HBClient::DB::Core->new( root => $root );
 $db->initialize( create => 1 );
 my $dbh = $db->{dbh};
 my $ih  = 'a' x 40;

@@ -1,12 +1,18 @@
 package HBClient::DEV::Diagnostics;
 use v5.40;
 use common::sense;
-use feature        qw( signatures );
-use POSIX          ();
+
 use Cwd            qw( abs_path );
+use feature        qw( signatures );
 use File::Basename qw( dirname );
+use POSIX          ();
+
 my $repo = abs_path( dirname( __FILE__ ) . '/../../../..' );
 my $revision;
+
+sub environment () {
+  return {%{_revision()}};
+}
 
 sub _git ( @args ) {
   local $?;
@@ -41,9 +47,5 @@ sub _revision () {
     }
   }
   return $revision;
-}
-
-sub environment () {
-  return {%{_revision()}};
 }
 1;

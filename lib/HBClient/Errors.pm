@@ -1,7 +1,9 @@
 package HBClient::Errors;
 use v5.40;
 use common::sense;
-use feature         qw(signatures);
+
+use feature qw(signatures);
+
 use HBClient::Log   qw();
 use HBClient::Utils qw(utc_timestamp);
 
@@ -55,17 +57,6 @@ sub new ( $class, %options ) {
       }, $class;
 }
 
-# Keep the caller's decision to die explicit. Carry the original location
-# across eval boundaries without parsing our own human-readable messages.
-sub failure ( $self, $condition, $message ) {
-  my ( undef, $source, $line ) = caller;
-  return {
-          condition => $condition,
-          message   => $message,
-          source    => $source,
-          line      => $line};
-}
-
 sub diagnose ( $self, $event ) {
   my @stack;
   for my $frame ( 1 .. 24 ) {
@@ -106,6 +97,61 @@ sub diagnose ( $self, $event ) {
     $report->{environment}{dev_enrichment} = 'unavailable';
   }
   return $report;
+}
+
+# Keep the caller's decision to die explicit. Carry the original location
+# across eval boundaries without parsing our own human-readable messages.
+sub failure ( $self, $condition, $message ) {
+  my ( undef, $source, $line ) = caller;
+  return {
+          condition => $condition,
+          message   => $message,
+          source    => $source,
+          line      => $line};
+}
+
+# The outer operation reports once, including failures in nested backups.
+sub guard ( $self, $operation, $work ) {
+
+  my $result  = eval { $work->() };
+  my $failure = $@;
+  if ( ref $failure || length $failure ) {
+    my %details;
+    if ( ref $failure eq 'HASH' && exists $failure->{condition} ) {
+      %details = %$failure;
+    } else {
+      my $message = "$failure";
+      $details{message} = $message;
+      if ( $message =~ / at (.+?) line (\d+)/ ) {
+        @details{qw(source line)} = ( $1, $2 );
+      }
+
+      # Only classify external SQLite exceptions by text.
+      if ( $message =~ /DB[DI]/ ) {
+        if ( $message =~
+           /not a database|malformed database|database disk image is malformed/i
+            )
+        {
+          $details{condition} = 'integrity_failed';
+        } elsif ( $message =~ /database is locked/i ) {
+          $details{condition} = 'database_busy';
+        } elsif ( $message =~ /database or disk is full/i ) {
+          $details{condition} = 'database_full';
+        } elsif ( $message =~ /readonly database/i ) {
+          $details{condition} = 'database_readonly';
+        } elsif ( $message =~ /disk I\/O error/i ) {
+          $details{condition} = 'database_io';
+        }
+      }
+    }
+    if ( delete $details{already_reported} ) { die $details{message}; }
+    my $event = eval { $self->report( %details, operation => $operation ) };
+    unless ( $event ) {
+      print STDERR "Error reporting failed during $operation\n";
+    }
+    die $details{message};
+  }
+  return $result;
 }
 
 sub report ( $self, %args ) {
@@ -222,49 +268,5 @@ sub report ( $self, %args ) {
     %$event,
 
     logged => $logged && $recorded && $finished ? 1 : 0};
-}
-
-# The outer operation reports once, including failures in nested backups.
-sub guard ( $self, $operation, $work ) {
-
-  my $result  = eval { $work->() };
-  my $failure = $@;
-  if ( ref $failure || length $failure ) {
-    my %details;
-    if ( ref $failure eq 'HASH' && exists $failure->{condition} ) {
-      %details = %$failure;
-    } else {
-      my $message = "$failure";
-      $details{message} = $message;
-      if ( $message =~ / at (.+?) line (\d+)/ ) {
-        @details{qw(source line)} = ( $1, $2 );
-      }
-
-      # Only classify external SQLite exceptions by text.
-      if ( $message =~ /DB[DI]/ ) {
-        if ( $message =~
-           /not a database|malformed database|database disk image is malformed/i
-            )
-        {
-          $details{condition} = 'integrity_failed';
-        } elsif ( $message =~ /database is locked/i ) {
-          $details{condition} = 'database_busy';
-        } elsif ( $message =~ /database or disk is full/i ) {
-          $details{condition} = 'database_full';
-        } elsif ( $message =~ /readonly database/i ) {
-          $details{condition} = 'database_readonly';
-        } elsif ( $message =~ /disk I\/O error/i ) {
-          $details{condition} = 'database_io';
-        }
-      }
-    }
-    if ( delete $details{already_reported} ) { die $details{message}; }
-    my $event = eval { $self->report( %details, operation => $operation ) };
-    unless ( $event ) {
-      print STDERR "Error reporting failed during $operation\n";
-    }
-    die $details{message};
-  }
-  return $result;
 }
 1;

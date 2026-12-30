@@ -1,10 +1,12 @@
 package HBClient::Config;
 use v5.40;
 use common::sense;
+
+use Errno   qw(ENOENT);
+use Fcntl   qw(O_RDONLY O_NONBLOCK);
 use feature qw(signatures);
 use File::Spec;
-use Fcntl           qw(O_RDONLY O_NONBLOCK);
-use Errno           qw(ENOENT);
+
 use HBClient::Utils qw(duration_seconds);
 
 # Names are unique across sections so runtime overrides stay flat.
@@ -24,30 +26,6 @@ my %settings = (
          reserve_percent       => [ 'storage',  2,     'percentage below 100' ],
 );
 my %sections = map { $_->[0] => 1 } values %settings;
-
-sub _value ( $name, $input, $location ) {
-  my ( $section, undef, $type ) = $settings{$name}->@*;
-  my $value = defined $input && !ref $input ? "$input" : '';
-  my $integer =
-      $value =~ /\A(?:0|[1-9][0-9]*)\z/ && $value <= 9223372036854775807;
-  my $decimal =
-      $value =~ /\A[0-9]+(?:[.][0-9]+)?\z/ && $value <= 9223372036854775807;
-  if ( $type eq 'duration' || $type eq 'positive duration' ) {
-    my $seconds = eval { duration_seconds( $value ) };
-    if ( defined $seconds && ( $seconds > 0 || $type eq 'duration' ) ) {
-      return $seconds;
-    }
-  } elsif (    ( $type eq 'boolean' && $value =~ /\A[01]\z/ )
-            || ( $type eq 'positive integer'     && $integer && $value > 0 )
-            || ( $type eq 'nonnegative integer'  && $integer )
-            || ( $type eq 'integer >= 2'         && $integer && $value >= 2 )
-            || ( $type eq 'number >= 1'          && $decimal && $value >= 1 )
-            || ( $type eq 'percentage below 100' && $decimal && $value < 100 ) )
-  {
-    return 0 + $value;
-  }
-  die "$location Invalid $section settings. $name='$value' expected $type\n";
-}
 
 sub new ( $class, %options ) {
   my $root     = delete $options{root};
@@ -132,5 +110,29 @@ sub new ( $class, %options ) {
 sub get ( $self, $name ) {
   unless ( exists $settings{$name} ) { die "Unknown setting $name\n"; }
   return $self->{$name};
+}
+
+sub _value ( $name, $input, $location ) {
+  my ( $section, undef, $type ) = $settings{$name}->@*;
+  my $value = defined $input && !ref $input ? "$input" : '';
+  my $integer =
+      $value =~ /\A(?:0|[1-9][0-9]*)\z/ && $value <= 9223372036854775807;
+  my $decimal =
+      $value =~ /\A[0-9]+(?:[.][0-9]+)?\z/ && $value <= 9223372036854775807;
+  if ( $type eq 'duration' || $type eq 'positive duration' ) {
+    my $seconds = eval { duration_seconds( $value ) };
+    if ( defined $seconds && ( $seconds > 0 || $type eq 'duration' ) ) {
+      return $seconds;
+    }
+  } elsif (    ( $type eq 'boolean' && $value =~ /\A[01]\z/ )
+            || ( $type eq 'positive integer'     && $integer && $value > 0 )
+            || ( $type eq 'nonnegative integer'  && $integer )
+            || ( $type eq 'integer >= 2'         && $integer && $value >= 2 )
+            || ( $type eq 'number >= 1'          && $decimal && $value >= 1 )
+            || ( $type eq 'percentage below 100' && $decimal && $value < 100 ) )
+  {
+    return 0 + $value;
+  }
+  die "$location Invalid $section settings. $name='$value' expected $type\n";
 }
 1;

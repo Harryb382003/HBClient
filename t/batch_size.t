@@ -3,10 +3,10 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root );
+my $db   = HBClient::DB::Core->new( root => $root );
 $db->initialize( create => 1 );
 my $dbh = $db->{dbh};
 $dbh->do( 'CREATE TABLE sample(ih TEXT PRIMARY KEY, n INTEGER)' );
@@ -40,7 +40,7 @@ my %input = map { sprintf( '%040x', $_ ) => {n => $_} } 1 .. 101;
 $db->verified_batch( \%input, %operations );
 is_deeply \@sizes, [101], 'explicit batch remains atomic';
 $db->close;
-$db = HBClient::DB->new( root => $root, sql_batch_size => 3 );
+$db = HBClient::DB::Core->new( root => $root, sql_batch_size => 3 );
 $db->initialize;
 $dbh   = $db->{dbh};
 %input = map { sprintf( '%040x', $_ ) => {n => $_} } 1 .. 7;
@@ -134,7 +134,7 @@ is $dbh->selectrow_array( 'SELECT count(*) FROM sample' ), 0,
 $db->close;
 
 for my $invalid ( 0, -1, 1.5, 'abc' ) {
-  eval { HBClient::DB->new( root => $root, sql_batch_size => $invalid ) };
+  eval { HBClient::DB::Core->new( root => $root, sql_batch_size => $invalid ) };
   like $@, qr/positive integer/, "reject $invalid";
 }
 done_testing;

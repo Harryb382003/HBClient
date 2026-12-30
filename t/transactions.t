@@ -3,10 +3,10 @@ use common::sense;
 use feature qw(signatures);
 use Test::More;
 use File::Temp qw(tempdir);
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root = tempdir( CLEANUP => 1 );
-my $db   = HBClient::DB->new( root => $root );
+my $db   = HBClient::DB::Core->new( root => $root );
 eval {
   $db->transaction( sub { return {ok => 1} } );
 };

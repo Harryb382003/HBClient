@@ -6,11 +6,11 @@ use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use JSON::PP   qw(decode_json);
 use POSIX      ();
-use HBClient::DB;
+use HBClient::DB::Core;
 
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
-my $db = HBClient::DB->new(
+my $db = HBClient::DB::Core->new(
                          root           => $root,
                          sql_batch_size => 3,
                          early_rotation => 0,
@@ -33,7 +33,7 @@ $dbh->do( 'CREATE TABLE parent(id INTEGER PRIMARY KEY)' );
 $dbh->do(
 'CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)'
 );
-my $reader = HBClient::DB->new( root => $root );
+my $reader = HBClient::DB::Core->new( root => $root );
 $reader->initialize( read_only => 1 );
 $db->transaction(
   sub {
@@ -154,11 +154,11 @@ my $baseline = {
 is_deeply $db->backup_state, $baseline,
     'baseline matches the published manifest';
 $db->close;
-$db = HBClient::DB->new( root => $root );
+$db = HBClient::DB::Core->new( root => $root );
 is_deeply $db->initialize,   $identity, 'clean restart';
 is_deeply $db->backup_state, $baseline, 'restart retained baseline';
 $db->close;
-my $restored = HBClient::DB->new( root => tempdir( CLEANUP => 1 ) );
+my $restored = HBClient::DB::Core->new( root => tempdir( CLEANUP => 1 ) );
 $restored->db_restore( $snapshot );
 is_deeply $restored->backup_state, $baseline,
     'restored state reflects selected snapshot';
@@ -168,7 +168,7 @@ $restored->close;
 my $pid = fork;
 unless ( defined $pid ) { die "fork failed: $!"; }
 unless ( $pid ) {
-  my $child = HBClient::DB->new( root => $root );
+  my $child = HBClient::DB::Core->new( root => $root );
   $child->initialize;
   $child->transaction(
     sub {
@@ -249,10 +249,10 @@ $db->close;
 my $v1 = tempdir( CLEANUP => 1 );
 copy( 'share/migrations/0001_database.sql', $v1 ) or die $!;
 my $profile = tempdir( CLEANUP => 1 );
-my $legacy  = HBClient::DB->new( root => $profile, migrations => $v1 );
+my $legacy  = HBClient::DB::Core->new( root => $profile, migrations => $v1 );
 my $old     = $legacy->db_create;
 $legacy->close;
-my $upgrade = HBClient::DB->new( root => $profile );
+my $upgrade = HBClient::DB::Core->new( root => $profile );
 is $upgrade->initialize->{database_id}, $old->{database_id},
     'v1 upgrade retains identity';
 my ( $safety ) = glob "$profile/backups/*.db.json";

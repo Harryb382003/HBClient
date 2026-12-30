@@ -6,7 +6,7 @@ The first component is the SQLite profile database. Use Perlbrew Perl 5.40 with 
 
 Copy [the commented example](share/hbclientrc.example) to `.hbclientrc` inside the profile directory alongside hbclient.db. All assignments in the template are commented out and document their defaults. Uncomment the settings to change. No configuration file is required for ordinary defaults. The application never rewrites the file.
 
-HBClient::DB reads the profile configuration when constructed. Pass `config_path => $path` to read a specific file instead. Explicit constructor settings override the selected file, which overrides built-in defaults. File errors are reported even if an override would mask them. Use `backup_qty` in place of the old constructor option `retain`. The configured SQL batch size, rotation, forecast and reserve settings apply immediately to new objects.
+HBClient::DB::Core reads the profile configuration when constructed. Pass `config_path => $path` to read a specific file instead. Explicit constructor settings override the selected file, which overrides built-in defaults. File errors are reported even if an override would mask them. Use `backup_qty` in place of the old constructor option `retain`. The configured SQL batch size, rotation, forecast and reserve settings apply immediately to new objects.
 
 `HBClient::Config->new(root => $profile)` reads the same settings independently. Use `$config->get('backup_interval')` to retrieve seconds. Names are case-sensitive. An assignment must appear in its declared section. Duplicate keys, unknown settings or sections, invalid values and missing explicit files are errors. Comments start with # or a semicolon on their own line or after whitespace. Booleans are 0 or 1. Durations use a positive integer followed by s, m, h, d or w. A bare 0 disables an interval or activity trigger. The retry delay must be positive.
 
@@ -20,9 +20,25 @@ For ordinary transaction and savepoint calls use operations => N after the callb
 
 Publishing a verified snapshot pair advances the live baseline to the current count and the manifest's epoch and ID. On restoration, the staged copy takes its baseline from the selected managed snapshot. Filesystem publication and the SQLite state update are separate. If bookkeeping fails after publication, the new pair stays on disk, the old baseline remains due and the caller receives an error. A retry can produce an additional backup.
 
+### Database modules and backup objects
+
+Load `HBClient::DB::Core` once. The files under `lib/HBClient/DB/` share that package, its transaction state and its connection locks. They group schema validation, recovery, transactions, verified writes, maintenance and backup SQL. Schedule backups with `HBClient::Scheduler::Backup`.
+
+```perl
+my $backup = $db->backup( as_object => 1 );
+my $inventory = $db->backup_inventory;
+$db->close;
+$backup->verify;
+my $latest = $inventory->newest_verified;
+```
+
+The default `$db->backup` and scheduler result still provide paths. A managed backup object retains the manifest identity and path independently of the writer. It exposes id, database_id, schema_version, created, size and checksum. Verification checks the original manifest fields, digest, SQLite integrity, database identity and migration history. Failure raises an exception. Disconnect the read-only handle returned by `open_verified` when finished. A new destination can accept the object directly through `$destination->db_restore($backup)`.
+
+For offline inspection, load `HBClient::Backup::Inventory` and construct it with `root => $profile` and optionally `expected_id => $database_id`, `directory => $backup_directory` or a custom migrations directory. No live database is required. Each inspection reads the current inventory. Use `scan` for one consistent listing of managed objects and incomplete paths. The count, oldest and newest methods use discovery in filename order. Only `newest_verified` checks the full contents, skipping unusable candidates without deleting them. It rejects ambiguous database identities. Use `HBClient::Backup::Snapshot->new(root => $profile, path => $path)` to inspect a specific managed pair. The root supplies a destination for diagnostic logs.
+
 ### Backup scheduling decisions
 
-Create `HBClient::Backup->new(db => $db)` for the open writer. It uses the profile's effective configuration and the system clock. Tests may supply `clock => sub { return $epoch }` and an optional HBClient::Config object via `config`.
+Create `HBClient::Scheduler::Backup->new(db => $db)` for the open writer. It uses the profile's effective configuration and the system clock. Tests may supply `clock => sub { return $epoch }` and an optional HBClient::Config object via `config`.
 
 - `$scheduler->status` returns the disposition, a boolean due flag and a reasons list. For an eligible writer it also includes the persistent counters, interval deadline, seconds remaining, overdue seconds and operations remaining.
 - `$scheduler->due` checks the same conditions and returns the boolean. If you also need the reasons, read status once.
@@ -51,7 +67,7 @@ Changing the target again resets progress. An increase that still leaves an over
 
 ## Database lifecycle
 
-`HBClient::DB->new(root => $directory)` selects an existing local profile directory. Keep it outside the repository. Each local profile permits one writable HBClient instance and independent readers. During startup, the profile directory has a short exclusive lock for a writer or a shared lock for readers. Contention fails immediately. Retry after startup completes.
+`HBClient::DB::Core->new(root => $directory)` selects an existing local profile directory. Keep it outside the repository. Each local profile permits one writable HBClient instance and independent readers. During startup, the profile directory has a short exclusive lock for a writer or a shared lock for readers. Contention fails immediately. Retry after startup completes.
 
 The writer holds an advisory lock on hbclient.lock until disconnect or process exit. Leave this file in place. Its existence alone does not indicate ownership. External software opening SQLite directly does not participate in this protocol. Open fresh connections in child processes and avoid inheriting live database handles.
 
