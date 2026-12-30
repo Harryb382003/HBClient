@@ -6,6 +6,8 @@ use DBI;
 use Errno    qw(ENOENT);
 use Storable ();
 use HBClient::Errors;
+use HBClient::Storage;
+use HBClient::Utils qw(human_bytes);
 use DBD::SQLite::Constants
     qw(SQLITE_OPEN_READONLY SQLITE_OPEN_READWRITE SQLITE_OPEN_CREATE);
 use Digest::SHA    qw(sha256_hex);
@@ -49,12 +51,9 @@ sub new ( $class, %options ) {
       }
       my $retain     = $options{retain}           // 3;
       my $multiplier = $options{space_multiplier} // 1.5;
-      my $reserve    = $options{reserve_percent}  // 2;
       unless (    $retain =~ /\A[1-9][0-9]*\z/
                && $multiplier =~ /\A[0-9]+(?:[.][0-9]+)?\z/
-               && $multiplier >= 1
-               && $reserve =~ /\A[0-9]+(?:[.][0-9]+)?\z/
-               && $reserve < 100 )
+               && $multiplier >= 1 )
       {
         die $errors->failure( 'options_invalid', "Invalid backup settings\n" );
       }
@@ -65,11 +64,15 @@ sub new ( $class, %options ) {
                  minimum_retained => $minimum_retained,
                  retain           => $retain,
                  space_multiplier => $multiplier,
-                 reserve_percent  => $reserve,
-                 space_probe      => $options{space_probe},
-                 errors           => $errors,
-                 root             => File::Spec->rel2abs( $root ),
-                 migrations       => $options{migrations} // $migration_root
+                 storage          =>
+                     HBClient::Storage->new(
+                                   reserve_percent => $options{reserve_percent},
+                                   space_probe     => $options{space_probe},
+                                   errors          => $errors
+                     ),
+                 errors     => $errors,
+                 root       => File::Spec->rel2abs( $root ),
+                 migrations => $options{migrations} // $migration_root
           }, $class;
     } );
 }
@@ -842,12 +845,12 @@ sub backup ( $self ) {
 sub backup_status ( $self ) {
   return
       $self->{errors}->guard(
-                          'backup status',
-                          sub { return $self->_storage_status( $self->{dbh} ); }
+                           'backup status',
+                           sub { return $self->_backup_status( $self->{dbh} ); }
       );
 }
 
-sub _storage_status ( $self, $dbh ) {
+sub _backup_status ( $self, $dbh ) {
   unless ( $dbh ) {
     die $self->{errors}->failure( 'database_closed', "Database closed\n" );
   }
@@ -884,33 +887,6 @@ sub _storage_status ( $self, $dbh ) {
 
   # Use the destination filesystem even when backups are on another mount.
   my $target = -d $directory ? $directory : $self->{root};
-  my ( $capacity, $available );
-  if ( $self->{space_probe} ) {
-    ( $capacity, $available ) = $self->{space_probe}->( $target );
-  } else {
-    local $ENV{LC_ALL} = 'C';
-    my $pipe;
-    unless ( open( $pipe, '-|', '/bin/df', '-Pk', $target ) ) {
-      die $self->{errors}
-          ->failure( 'backup_probe_failed', "Cannot run df: $!" );
-    }
-    my @lines = <$pipe>;
-    if (    close( $pipe )
-         && @lines == 2
-         && $lines[1] =~ /^.*?\s+(\d+)\s+\d+\s+(\d+)\s+\d+%\s+/ )
-    {
-      ( $capacity, $available ) = ( $1 * 1024, $2 * 1024 );
-    }
-  }
-  unless (    defined $capacity
-           && $capacity =~ /\A[1-9]\d*\z/
-           && defined $available
-           && $available =~ /\A\d+\z/
-           && $available <= $capacity )
-  {
-    die $self->{errors}->failure( 'backup_probe_failed',
-                                  "Cannot determine available backup space\n" );
-  }
 
   # SQLite page count includes committed pages even before a WAL checkpoint.
   my ( $pages )     = $dbh->selectrow_array( 'PRAGMA page_count' );
@@ -922,27 +898,36 @@ sub _storage_status ( $self, $dbh ) {
   for my $offset ( 1 .. $sample_count ) {
     $total += -s $snapshots[ -$offset ];
   }
-  my $average   = $sample_count ? $total / $sample_count : $current;
-  my $reserve   = ceil( $capacity * $self->{reserve_percent} / 100 );
-  my $missing   = $self->{retain} - $sample_count;
-  my $execution = $reserve + $current;
-  my $warning =
-      $reserve +
-      ceil(
+  my $average = $sample_count ? $total / $sample_count : $current;
+  my $missing = $self->{retain} - $sample_count;
+  my $forecast = ceil(
          ( $missing + $self->{space_multiplier} ) * max( $current, $average ) );
-  my $level = 'normal';
-  if    ( $available < $execution ) { $level = 'blocked' }
-  elsif ( $available < $warning )   { $level = 'warning' }
+  my $assessment =
+      $self->{storage}->assess(
+                                path        => $target,
+                                required    => $current,
+                                anticipated => $forecast );
+
+  # Keep the public backup levels stable. Only measured insufficient space
+  # qualifies for early rotation. Unavailable destinations never do.
+  my %levels = (
+                 NORMAL             => 'normal',
+                 WARNING            => 'warning',
+                 INSUFFICIENT_SPACE => 'blocked' );
+  my $level = $levels{$assessment->{disposition}};
+  unless ( defined $level ) {
+    die $self->{errors}->failure(
+        'backup_probe_failed',
+        "Cannot determine available backup space ($assessment->{disposition})\n"
+    );
+  }
   return {
-          level           => $level,
-          backups         => \@snapshots,
-          count           => $count,
-          average_bytes   => $average,
-          current_bytes   => $current,
-          available_bytes => $available,
-          reserve_bytes   => $reserve,
-          execution_bytes => $execution,
-          warning_bytes   => $warning};
+          %$assessment,
+          level         => $level,
+          backups       => \@snapshots,
+          count         => $count,
+          average_bytes => $average,
+          current_bytes => $current};
 }
 
 # Startup and post-backup checks are advisory. A failed probe must not
@@ -950,7 +935,7 @@ sub _storage_status ( $self, $dbh ) {
 sub _check_next_backup ( $self, $dbh, $status = undef ) {
   my $errors = $self->{errors};
   unless ( $status ) {
-    $status = eval { $self->_storage_status( $dbh ) };
+    $status = eval { $self->_backup_status( $dbh ) };
     unless ( $status ) {
       my $failure = $@;
       my $message = ref $failure eq 'HASH' ? $failure->{message} : "$failure";
@@ -965,17 +950,16 @@ sub _check_next_backup ( $self, $dbh, $status = undef ) {
   }
   return if $status->{level} eq 'normal';
   my $blocked = $status->{level} eq 'blocked';
-  my $threshold =
-      $blocked ? $status->{execution_bytes} : $status->{warning_bytes};
+  my $shortfall =
+        $blocked
+      ? $status->{shortfall_bytes}
+      : $status->{forecast_shortfall_bytes};
+  my $needed = human_bytes( $shortfall, minimum => 1 );
   my $message =
       $blocked
       ? 'Not enough space for the next backup'
       : 'Low space for the full backup rotation';
-  $message .= sprintf(
-                       "; free at least %d MiB on the backup volume.\n",
-                       ceil(
-                           ( $threshold - $status->{available_bytes} ) / 1048576
-                       ) );
+  $message .= ". Please free at least $needed on the backup volume.\n";
   $errors->report(
                    condition => 'backup_space_low',
                    operation => 'backup forecast',
@@ -1003,7 +987,7 @@ sub _backup_snapshot ( $self ) {
   {
     die $errors->failure( 'backup_failed', "Backup rotation unavailable: $!" );
   }
-  my $status = $self->_storage_status( $dbh );
+  my $status = $self->_backup_status( $dbh );
 
   # Early retirement is a last resort. Never use it to satisfy a forecast.
   my $retired_early = 0;
@@ -1013,7 +997,7 @@ sub _backup_snapshot ( $self ) {
   {
     my ( $oldest, @survivors ) = @{$status->{backups}};
     my @original  = lstat $oldest;
-    my $shortfall = $status->{execution_bytes} - $status->{available_bytes};
+    my $shortfall = $status->{shortfall_bytes};
 
     # Hard links and sparse files can overstate what unlink will free.
     if (    @original
@@ -1066,15 +1050,14 @@ sub _backup_snapshot ( $self ) {
 
       # Snapshots or concurrent writes can prevent the expected space gain.
       # Reuse the normal gate exactly once. Never try another retirement.
-      $status = $self->_storage_status( $dbh );
+      $status = $self->_backup_status( $dbh );
     }
   }
   if ( $status->{level} eq 'blocked' ) {
-    my $needed = ceil(
-        ( $status->{execution_bytes} - $status->{available_bytes} ) / 1048576 );
+    my $needed = human_bytes( $status->{shortfall_bytes}, minimum => 1 );
     die $errors->failure(
       'backup_space_low',
-"Not enough space for the next backup; free at least $needed MiB on the backup volume.\n"
+"Not enough space for the next backup. Please free at least $needed on the backup volume.\n"
     );
   }
   $self->_check_next_backup( $dbh, $status );

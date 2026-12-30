@@ -1,9 +1,9 @@
 package HBClient::Errors;
 use v5.40;
 use common::sense;
-use feature       qw(signatures);
-use HBClient::Log qw();
-use POSIX         ();
+use feature         qw(signatures);
+use HBClient::Log   qw();
+use HBClient::Utils qw(utc_timestamp);
 
 # Codes identify conditions. Only a specific handler can confirm resolution.
 my %codes = (
@@ -72,9 +72,8 @@ sub diagnose ( $self, $event ) {
   my $report = {
     %$event,
     format      => 'hbc.diagnostic.v1',
-    recorded_at =>
-        POSIX::strftime( '%Y-%m-%dT%H:%M:%SZ', gmtime $event->{timestamp} ),
-    todo => $event->{handler_error}
+    recorded_at => utc_timestamp( $event->{timestamp} ),
+    todo        => $event->{handler_error}
     ? 'Repair specific handler'
     : 'Investigate unresolved variant or fix origin',
     environment => {

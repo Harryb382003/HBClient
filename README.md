@@ -37,6 +37,16 @@ HBClient::Errors diagnoses failures and builds diagnostic records. HBClient::Log
 
 Ship lib/ and share/ without the repository DEV/ directory. The profile's DEV/errors.log still works. To enable Git revision details in a checkout, add DEV/lib to Perl's module search path. Run `prove -l -I DEV/lib t` for development or `prove -l t` without that path. Only Errors::diagnose requests the optional provider.
 
+## Shared storage assessment
+
+`HBClient::Storage->new(reserve_percent => 2)` accepts an optional `space_probe` callback returning total and available bytes for the supplied absolute directory. By default it runs df. `status(path => $directory)` measures an existing writable destination and returns capacity_bytes, available_bytes, reserve_bytes and usable_bytes. NORMAL here means a successful measurement.
+
+Call `assess(path => $directory, required => $bytes, anticipated => $forecast)` for a decision. The optional forecast is total demand including the immediate operation. Both amounts exclude the reserve. NORMAL and WARNING allow execution. WARNING means only the forecast exceeds usable space. INSUFFICIENT_SPACE blocks execution. The result includes allowed, shortfall_bytes and forecast_shortfall_bytes. Measurements do not reserve space.
+
+Pass `volume_online => 0` when the caller knows the intended volume is offline. The module does not track volume UUIDs. VOLUME_OFFLINE, ACCESS_DENIED and UNKNOWN all block execution without inventing capacity. A missing directory or a failed probe is UNKNOWN. Callers own diagnostics and recovery. Backups retain their normal, warning and blocked levels and report unavailable measurements through backup_probe_failed.
+
+Import `human_bytes` and `utc_timestamp` from HBClient::Utils for display. Sizes use binary units. Use `minimum => 1` to round space requests upward. Timestamps use UTC and whole epoch seconds.
+
 ## Backup storage
 
 Pass `retain => 3`, `space_multiplier => 1.5` and `reserve_percent => 2` to the constructor to override these defaults. The reserve is a percentage of the backup volume's total capacity. The engine queries the destination with df before each manual or migration snapshot. Startup and post-rotation checks warn on STDERR and in the profile log. Call `$db->backup_status` to refresh the forecast after an import.
