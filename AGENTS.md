@@ -12,3 +12,11 @@
 - Rank metadata key usage by distinct torrent identities. Track physical copies separately.
 - HBClient is standalone. QBTL and qBittorrent are references and import sources. Keep SQL and schema migrations in HBClient::DB. Keep filesystem payload operations, network calls, business decisions and UI outside it.
 - Missing or unreadable data never establishes absence. Use disposable profiles for tests. Never initialize over a missing established database. Keep user data outside Git.
+
+## Deployment and ownership
+
+- Keep the same core usable from a desktop application, a background process independent of the GUI, or an unattended service. GUI, CLI and API callers handle interaction. Keep prompts and platform-specific session management outside the core.
+- Support configurable storage paths. Do not assume a graphical login, a particular home directory or a dedicated service account.
+- Distinguish the account running HBClient, the database owner and the payload owner. They may differ. Check effective access for each operation, including permissions granted through groups or ACLs. Restrict database and backup access independently of payload access.
+- Expect authorized users to manage payloads directly. Preserve the torrent manifest as the expected layout and record filesystem observations separately. Reconcile moves, renames, edits and deletions before acting. Never assume unrelated files in a shared directory belong to a torrent or blindly overwrite or delete them.
+- An offline volume or denied access leaves payload status unknown. Defer affected work and let unrelated work continue.

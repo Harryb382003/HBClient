@@ -132,9 +132,14 @@ $db->initialize;
 $dbh  = $db->{dbh};
 $mode = 'partial';
 eval { $db->verified_batch( \%batch, %operations ) };
-like $@, qr/changed between attempts/, 'concurrent change stops retry';
+like $@, qr/External database modification/, 'concurrent change stops retry';
 is $reader->( [$first] )->{$first}{name}, 'newer', 'external commit preserved';
 $db->close;
+eval { $db->initialize };
+like $@, qr/requires review/, 'retry incident survives restart';
+
+# Acknowledge the inspected test edit before testing fresh writes.
+unlink "$root/hbclient.db.review" or die $!;
 $other->sqlite_busy_timeout( 20 );
 $other->{PrintError} = 0;
 $mode = 'normal';
@@ -160,6 +165,7 @@ is $other->selectrow_array( "SELECT name FROM items WHERE ih=?",
     'updated', 'new value visible after commit';
 ok $other->do( "UPDATE items SET name='after' WHERE ih=?", undef, $first ),
     'writer lock released after commit';
-$db->close;
+eval { $db->close };
+like $@, qr/External database modification/, 'shutdown catches later change';
 $other->disconnect;
 done_testing;

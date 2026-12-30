@@ -3,6 +3,7 @@ use v5.40;
 use common::sense;
 use feature qw(signatures);
 use DBI;
+use Errno    qw(ENOENT);
 use Storable ();
 use HBClient::Errors;
 use DBD::SQLite::Constants
@@ -170,12 +171,21 @@ sub _difference ( $expected, $actual, $path ) {
   return undef;
 }
 
-# Validate the complete input before the first independent commit.
-sub _batch_keys ( $self, $batch, $options ) {
-  my $dbh = $self->{dbh};
-  unless ( $dbh ) {
+sub _require_writer ( $self ) {
+  unless ( $self->{dbh} ) {
     die $self->{errors}->failure( 'database_closed', "Database closed\n" );
   }
+  unless ( $self->{application_lock} && $self->{owner_pid} == $$ ) {
+    die $self->{errors}->failure(
+      'database_readonly',
+"Write requires application ownership; read-only or inherited connection\n"
+    );
+  }
+}
+
+# Validate the complete input before the first independent commit.
+sub _batch_keys ( $self, $batch, $options ) {
+  $self->_require_writer;
   if ( $self->in_transaction ) {
     die $self->{errors}->failure( 'transaction_active',
                               "Verified batch requires its own transaction\n" );
@@ -239,21 +249,12 @@ sub verified_batch ( $self, $batch, %options ) {
       my ( $write, $read ) = @options{qw(write read)};
       my $summary = {ok => 1, attempts => 0, committed => [], rejected => {}};
       return $summary unless @pending;
-      my $initial_version;
       for my $attempt ( 1, 2 ) {
         $summary->{attempts} = $attempt;
         my %differences;
         my $result = $self->_transaction(
           $dbh,
           sub {
-         # Reconciliation may be stale if another connection committed during
-         # the gap between rollback and retry. Require fresh input in that case.
-            my ( $version ) = $dbh->selectrow_array( 'PRAGMA data_version' );
-            $initial_version //= $version;
-            if ( $version != $initial_version ) {
-              die $self->{errors}->failure( 'verification_retry_failed',
-                       "Database changed between attempts; reconcile again\n" );
-            }
             for my $ih ( @pending ) {
 
               # A writer must never alter the verification baseline.
@@ -326,9 +327,7 @@ sub transaction ( $self, $work ) {
   return $self->{errors}->guard(
     'transaction',
     sub {
-      unless ( $self->{dbh} ) {
-        die $self->{errors}->failure( 'database_closed', "Database closed\n" );
-      }
+      $self->_require_writer;
       return $self->_transaction( $self->{dbh}, $work );
     } );
 }
@@ -345,6 +344,7 @@ sub _transaction ( $self, $dbh, $work ) {
     # DBD::SQLite defers BEGIN until the first statement. Materialize it
     # before a first nested SAVEPOINT can become the outer transaction.
     $dbh->selectrow_array( 'SELECT 1' );
+    unless ( $self->{staging} ) { $self->_check_external( $dbh ); }
     $result = $work->();
     if ( exists $state->{failure} ) { die $state->{failure}; }
     $self->_validate_result( $result );
@@ -377,6 +377,8 @@ sub _transaction ( $self, $dbh, $work ) {
       my $secondary = "$@";
       delete $self->{dbh};
       eval { $dbh->disconnect };
+      delete $self->{application_lock};
+      delete $self->{owner_pid};
       my $cause =
             $completed             ? 'record rejected'
           : ref $failure eq 'HASH' ? $failure->{message}
@@ -441,6 +443,84 @@ sub savepoint ( $self, $work ) {
   return $result;
 }
 
+# Keep the incident across restarts. A missing clean-shutdown digest alone
+# would allow a structurally valid external edit to pass crash recovery.
+sub _external_change ( $self, $reason ) {
+  my $failure = $self->{errors}->failure( 'external_database_modification',
+    "External database modification: $reason. Writer suspended pending review\n"
+  );
+  if ( $self->{incident} ) {
+    $failure->{already_reported} = 1;
+  } else {
+    $self->{incident} = 1;
+    my $marker;
+    unless (
+             sysopen(
+                      $marker,
+                      "$self->{root}/hbclient.db.review",
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600 ) )
+    {
+      $failure->{message} .= "Could not create review marker: $!\n";
+    }
+  }
+  die $failure;
+}
+
+sub _check_external ( $self, $dbh ) {
+  if ( $self->{incident} ) { $self->_external_change( 'review required' ); }
+  my @current = lstat "$self->{root}/hbclient.db";
+  unless ( @current && -f _ && "$current[0]:$current[1]" eq $self->{identity} )
+  {
+    $self->_external_change( 'database file replaced or missing' );
+  }
+  my ( $version ) = $dbh->selectrow_array( 'PRAGMA main.data_version' );
+  unless ( defined $version ) {
+    die $self->{errors}
+        ->failure( 'database_io', "Cannot read database version\n" );
+  }
+  if ( $version != $self->{data_version} ) {
+    $self->_external_change(
+"unexpected SQLite data version change ($self->{data_version} to $version)"
+    );
+  }
+  return 1;
+}
+
+# Idle callers can poll without starting a write transaction.
+sub check_external_changes ( $self ) {
+  return $self->{errors}->guard(
+    'external check',
+    sub {
+      $self->_require_writer;
+      if ( $self->in_transaction ) {
+        die $self->{errors}->failure( 'transaction_active',
+                                      "Cannot poll inside a transaction\n" );
+      }
+      return $self->_check_external( $self->{dbh} );
+    } );
+}
+
+sub _checksum ( $self, $path ) {
+  my $input;
+  unless ( sysopen( $input, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
+           && -f $input )
+  {
+    die $self->{errors}
+        ->failure( 'checksum_failed', "Cannot read database: $!\n" );
+  }
+  my @before = stat $input;
+  my $digest = Digest::SHA->new( 256 )->addfile( $input )->hexdigest;
+  my @after  = lstat $path;
+  unless (    @after
+           && -f _
+           && "@before[0,1,7,9,10]" eq "@after[0,1,7,9,10]"
+           && "$after[0]:$after[1]" eq $self->{identity} )
+  {
+    $self->_external_change( 'database changed during checksum' );
+  }
+  return $digest;
+}
+
 sub initialize ( $self, %options ) {
   return $self->{errors}->guard(
     defined $options{restore} ? 'restore' : 'initialize',
@@ -448,6 +528,47 @@ sub initialize ( $self, %options ) {
       if ( $self->{dbh} ) {
         die $self->{errors}
             ->failure( 'database_already_open', "Already open\n" );
+      }
+      my $read_only = $options{read_only} // 0;
+      unless ( $read_only =~ /\A[01]\z/ ) {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Invalid read_only option\n" );
+      }
+      if ( $read_only && ( $options{create} || defined $options{restore} ) ) {
+        die $self->{errors}->failure( 'database_readonly',
+                               "Cannot create or restore in read-only mode\n" );
+      }
+
+      # The directory already exists even for a new or read-only profile.
+      # Hold it only through startup. Readers may initialize together.
+      my $initialization_lock;
+      unless ( sysopen( $initialization_lock, $self->{root}, O_RDONLY ) ) {
+        die $self->{errors}
+            ->failure( 'database_io', "Cannot open profile directory: $!" );
+      }
+      my $mode = $read_only ? LOCK_SH : LOCK_EX;
+      unless ( flock( $initialization_lock, $mode | LOCK_NB ) ) {
+        die $self->{errors}->failure( 'initialization_locked',
+                             "Cannot acquire profile initialization lock: $!" );
+      }
+
+      # Never unlink this file. Replacing the inode would let a second
+      # writer lock a different file while the first owner was still active.
+      my $application_lock;
+      unless ( $read_only ) {
+        my $lock_path = "$self->{root}/hbclient.lock";
+        unless (
+                 sysopen( $application_lock, $lock_path,
+                          O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600 )
+                 && -f $application_lock )
+        {
+          die $self->{errors}->failure( 'database_unsafe',
+                                        "Cannot open application lock: $!" );
+        }
+        unless ( flock( $application_lock, LOCK_EX | LOCK_NB ) ) {
+          die $self->{errors}->failure( 'application_locked',
+                       "Cannot acquire application lock for this profile: $!" );
+        }
       }
       my $path = "$self->{root}/hbclient.db";
       if ( -l $path ) {
@@ -468,6 +589,35 @@ sub initialize ( $self, %options ) {
       unless ( $fresh || -f $path ) {
         die $self->{errors}->failure( 'database_missing',
                              "Database missing; explicit creation required\n" );
+      }
+
+      my $checksum = "$path.sha256";
+      my $expected;
+      unless ( $read_only ) {
+        delete $self->{incident};
+        if ( lstat "$path.review" || !$!{ENOENT} ) {
+          die $self->{errors}->failure( 'external_database_modification',
+                                  "Database requires review before writing\n" );
+        }
+        if ( lstat $checksum ) {
+          my $input;
+          unless ( !$fresh
+             && -f _
+             && sysopen( $input, $checksum, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
+             && -f $input
+             && ( stat $input )[3] == 1
+             && ( stat $input )[7] == 65
+             && read( $input, $expected, 66 ) == 65
+             && $expected =~ /\A[0-9a-f]{64}\n\z/ )
+          {
+            die $self->{errors}->failure( 'checksum_failed',
+                                      "Unsafe or invalid database checksum\n" );
+          }
+          chomp $expected;
+        } elsif ( !$!{ENOENT} ) {
+          die $self->{errors}->failure( 'checksum_failed',
+                                     "Cannot inspect database checksum: $!\n" );
+        }
       }
 
       # Verify the whole migration sequence before changing any data.
@@ -524,13 +674,45 @@ sub initialize ( $self, %options ) {
           $dbh->sqlite_backup_from_file( $restore );
           $source->disconnect;
         }
+      } elsif ( $read_only ) {
+        $dbh = _connect( $path, SQLITE_OPEN_READONLY );
+        $dbh->do( 'PRAGMA query_only = ON' );
       } else {
         $dbh = _connect( $path, SQLITE_OPEN_READWRITE );
       }
+      local $self->{staging} = $fresh;
       local $self->{working} = $dbh;
+      unless ( $read_only ) {
+        my @file = lstat( $fresh ? $stage->filename : $path );
+        $self->{identity} = "$file[0]:$file[1]";
+        ( $self->{data_version} ) =
+            $dbh->selectrow_array( 'PRAGMA main.data_version' );
+        unless ( $fresh ) {
+          if ( defined $expected ) {
+
+            # SQLite has already opened the database and recovered hot journals.
+            # An inert rollback journal may legitimately survive a crash.
+            if ( -s "$path-wal"
+                 || $self->_checksum( $path ) ne $expected )
+            {
+              $self->_external_change(
+                       'shutdown checksum mismatch or pending SQLite journal' );
+            }
+          } else {
+            $self->{errors}->report(
+                 condition => 'shutdown_unverified',
+                 severity  => 'WARNING',
+                 operation => 'initialize',
+                 message   =>
+                     "Missing shutdown checksum. Running full integrity check\n"
+            );
+          }
+        }
+      }
       my $version = 0;
       unless ( $creating ) {
-        my $status = $self->_validate( $dbh );
+        my $status =
+            $self->_validate( $dbh, !$read_only && !defined $expected );
         if ( defined $options{expected_id}
              && $status->{database_id} ne $options{expected_id} )
         {
@@ -538,6 +720,17 @@ sub initialize ( $self, %options ) {
               ->failure( 'identity_mismatch', "Unexpected profile identity\n" );
         }
         $version = $status->{schema_version};
+      }
+      if ( $read_only && $version < @plan ) {
+        die $self->{errors}->failure( 'migration_required',
+                         "Read-only profile requires migration by a writer\n" );
+      }
+      unless ( $fresh || $read_only ) {
+        $self->_check_external( $dbh );
+        if ( defined $expected && !unlink( $checksum ) ) {
+          die $self->{errors}->failure( 'checksum_failed',
+                                     "Cannot consume shutdown checksum: $!\n" );
+        }
       }
       if ( $version < @plan ) {
         unless ( $fresh ) {
@@ -572,10 +765,20 @@ sub initialize ( $self, %options ) {
               ->failure( 'database_io', "Cannot install database: $!" );
         }
         $dbh = _connect( $path, SQLITE_OPEN_READWRITE );
+        ( $self->{data_version} ) =
+            $dbh->selectrow_array( 'PRAGMA main.data_version' );
       }
       my $status = $self->_validate( $dbh );
-      $self->{dbh} = $dbh;
-      $self->_check_next_backup( $dbh );
+      unless ( $read_only ) {
+        $self->_check_next_backup( $dbh );
+        $self->_check_external( $dbh );
+      }
+
+      # Transfer ownership only when startup has fully succeeded. All
+      # earlier failures automatically close the lexical lock handles.
+      $self->{application_lock} = $application_lock;
+      $self->{dbh}              = $dbh;
+      $self->{owner_pid}        = $$;
       return $status;
     } );
 }
@@ -596,7 +799,11 @@ sub backup ( $self ) {
     die $self->{errors}->failure( 'transaction_active',
                                   "Cannot backup during a transaction\n" );
   }
-  return $self->{errors}->guard( "backup", sub { $self->_backup_snapshot } );
+  return
+      $self->{errors}->guard(
+                  "backup",
+                  sub { $self->_require_writer; return $self->_backup_snapshot }
+      );
 }
 
 sub backup_status ( $self ) {
@@ -750,6 +957,7 @@ sub _backup_snapshot ( $self ) {
   unless ( $dbh ) {
     die $errors->failure( 'database_closed', "Database closed\n" );
   }
+  $self->_check_external( $dbh );
   my $directory = "$self->{root}/backups";
   if ( -l $directory || ( !-d $directory && !mkdir( $directory, 0700 ) ) ) {
     die $errors->failure( 'backup_failed', "Backup directory: $!" );
@@ -801,6 +1009,7 @@ sub _backup_snapshot ( $self ) {
         die $errors->failure( 'backup_failed',
            "Early rotation refused: existing backups could not be verified\n" );
       }
+      $self->_check_external( $dbh );
       my @current = lstat $oldest;
       unless (    @current
                && -f _
@@ -837,6 +1046,7 @@ sub _backup_snapshot ( $self ) {
   }
   $self->_check_next_backup( $dbh, $status );
   my $stage = File::Temp->new( DIR => $directory );
+  $self->_check_external( $dbh );
   $dbh->sqlite_backup_to_file( $stage->filename );
   my $copy     = _connect( $stage->filename, SQLITE_OPEN_READONLY );
   my $verified = $self->_validate( $copy, 1 );
@@ -845,6 +1055,7 @@ sub _backup_snapshot ( $self ) {
   my $stamp = strftime( '%Y%m%d-%H%M%S', gmtime $seconds );
   my $path  = sprintf( '%s/hbclient-%s-%06d.db', $directory, $stamp, $micros );
 
+  $self->_check_external( $dbh );
   unless ( link( $stage->filename, $path ) ) {
     die $errors->failure( 'backup_failed', "Cannot publish backup: $!" );
   }
@@ -860,6 +1071,7 @@ sub _backup_snapshot ( $self ) {
       $candidate->disconnect;
       $old->{database_id} eq $verified->{database_id};
     };
+    $self->_check_external( $dbh );
     unless ( $safe && !-l $oldest && unlink( $oldest ) ) {
       my $message = "Backup saved but could not safely retire $oldest\n";
       $errors->report(
@@ -882,9 +1094,50 @@ sub close ( $self ) {
   return $self->{errors}->guard(
     'close',
     sub {
-      my $dbh = delete $self->{dbh};
+      my $dbh = $self->{dbh};
       if ( $dbh ) {
-        $dbh->disconnect;
+        my $writer  = $self->{application_lock} && $self->{owner_pid} == $$;
+        my $path    = "$self->{root}/hbclient.db";
+        my $clean   = $writer && !$self->{incident};
+        my $checked = eval {
+          if ( $clean ) {
+            $self->_check_external( $dbh );
+            if ( $dbh->selectrow_array( 'PRAGMA journal_mode' ) eq 'wal' ) {
+              my ( $busy ) =
+                  $dbh->selectrow_array( 'PRAGMA wal_checkpoint(TRUNCATE)' );
+              if ( $busy ) {
+                die $self->{errors}->failure( 'checksum_failed',
+                                              "WAL checkpoint incomplete\n" );
+              }
+              $self->_check_external( $dbh );
+            }
+          }
+          1;
+        };
+        my $failure = $@;
+        unless ( $dbh->disconnect ) {
+          die $self->{errors}->failure( 'database_io', "Disconnect failed\n" );
+        }
+
+        # Hold the writer lock through atomic publication, even on error.
+        my $lock = delete $self->{application_lock};
+        delete $self->{dbh};
+        delete $self->{owner_pid};
+        unless ( $checked ) { die $failure; }
+        if     ( $clean ) {
+          my $digest = $self->_checksum( $path );
+          my $stage  = File::Temp->new( DIR => $self->{root} );
+          if ( -s "$path-wal" ) {
+            die $self->{errors}
+                ->failure( 'checksum_failed', "WAL remains after shutdown\n" );
+          }
+          unless ( print {$stage} "$digest\n"
+                 and $stage->close && link( $stage->filename, "$path.sha256" ) )
+          {
+            die $self->{errors}->failure( 'checksum_failed',
+                               "Cannot publish clean shutdown checksum: $!\n" );
+          }
+        }
       }
     } );
 }

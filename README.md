@@ -4,10 +4,13 @@ The first component is the SQLite profile database. Use Perlbrew Perl 5.40 with 
 
 ## Database lifecycle
 
-`HBClient::DB->new(root => $directory)` selects an existing local profile directory. Keep it outside the repository. Use one initializer per profile at a time.
+`HBClient::DB->new(root => $directory)` selects an existing local profile directory. Keep it outside the repository. Each local profile permits one writable HBClient instance and independent readers. During startup, the profile directory has a short exclusive lock for a writer or a shared lock for readers. Contention fails immediately. Retry after startup completes.
+
+The writer holds an advisory lock on hbclient.lock until disconnect or process exit. Leave this file in place. Its existence alone does not indicate ownership. External software opening SQLite directly does not participate in this protocol. Open fresh connections in child processes and avoid inheriting live database handles.
 
 - `$db->initialize(create => 1)` explicitly creates hbclient.db.
 - `$db->initialize(expected_id => $id)` opens an existing profile, checks the optional identity and applies pending migrations after a verified backup.
+- `$db->initialize(read_only => 1)` opens a current, existing database with SQLite read-only and query-only protections. It allows verification and backup status inspection, refuses creation, restore, migrations, transactions and backup rotation, and can be combined with expected_id. Errors still use the normal file logging policy.
 - `$db->verify` runs SQLite integrity, foreign key and migration history checks.
 - `$db->backup` returns a verified snapshot path under backups/.
 - `$db->initialize(restore => $snapshot)` restores into a profile with no database. Verify the recovered profile before changing which profile you use.
@@ -76,3 +79,13 @@ Use `$db->verified_batch(\%batch, write => $writer, read => $reader)` inside the
 From the checkout, run `/usr/bin/time -l perl DEV/bin/stress-db` with Perlbrew. Optional arguments are torrent count (a positive multiple of 100) and random seed. Defaults are 100000 and 42148. For a quick check use `perl DEV/bin/stress-db 1000`.
 
 The utility creates temporary profiles and accepts no database path. It compares plain and verified insert times, applies shuffled partial updates with deliberate mismatches, tests retry limits and competing writers, and exits a child process mid-transaction. A separate reader compares all synthetic rows against an in-memory reference after each phase. Use the timer's maximum resident set size for process memory including the reference dataset.
+
+## External database changes
+
+Keep one writer connection per profile. HBClient compares SQLite data_version on that connection and checks the database file identity during startup, before transaction callbacks (including retries), around backups and at shutdown. Call `$db->check_external_changes` periodically from the application's idle loop outside a transaction. The database module has no background timer. Configure journal mode before opening a writer session. Switching modes during a session can change the counter.
+
+Call `$db->close` explicitly. The writer checks for interference, checkpoints WAL if needed, disconnects and publishes hbclient.db.sha256 while holding the application lock. The next writer verifies and consumes the digest before migrations or ordinary writes. Readers leave it alone. A missing digest on an existing profile triggers a warning and full integrity checks, including on first adoption. This cannot establish whether valid data changed during an unclean shutdown. An incomplete checkpoint leaves no trusted digest.
+
+A detected external change suspends writes and backups and creates hbclient.db.review. Inspect logs/errors.log and use a read-only connection to assess the changes. Preserve the profile and compare it with a trusted snapshot before accepting edits. If accepting the inspected database, close all connections and archive the review marker and any stale checksum outside the profile. The next writer will perform full validation. Otherwise recover a verified snapshot into a separate profile.
+
+These checks detect accidental changes at checkpoints. They cannot exclude uncooperative writers during shutdown or authenticate files against someone able to replace both database and digest.

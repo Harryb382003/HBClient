@@ -102,10 +102,12 @@ my $growth = HBClient::DB->new(
                           space_probe => sub { return ( 100000000, 100000000 ) }
 );
 $growth->initialize;
-my $writer = DBI->connect( "dbi:SQLite:dbname=$root/hbclient.db",
-                           '', '', {RaiseError => 1} );
-$writer->do( 'CREATE TABLE growth AS SELECT zeroblob(262144) AS data' );
-$writer->disconnect;
+$growth->transaction(
+  sub {
+    $growth->{dbh}
+        ->do( 'CREATE TABLE growth AS SELECT zeroblob(262144) AS data' );
+    return {ok => 1};
+  } );
 my $forecast = $growth->backup_status;
 cmp_ok $forecast->{current_bytes}, '>', $forecast->{average_bytes},
     'larger live database';
