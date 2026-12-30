@@ -33,8 +33,8 @@
 # This affects the advance warning, not the immediate space requirement.
 # space_multiplier = 1.5
 
-# Time and activity determine when a backup is due. Automatic execution,
-# event triggers and retry handling are planned.
+# Time and activity determine when a backup is due. The scheduler
+# checks both on each run and waits between failed attempts.
 # Durations use whole units. Examples include 30s, 15m, 24h, 1d and 1w.
 # A bare 0 disables a time or activity trigger. Either enabled trigger can win.
 

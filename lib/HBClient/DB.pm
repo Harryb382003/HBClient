@@ -430,11 +430,12 @@ sub _record_operations ( $self, $dbh, %options ) {
   }
 }
 
-sub _read_backup_state ( $self, $dbh ) {
+sub _read_backup_state ( $self, $dbh, $schedule = 0 ) {
+  my $retry_column = $schedule ? ', retry_after_epoch' : '';
   my $state = $dbh->selectrow_hashref(
-    q{
+    qq{
  SELECT operation_count, last_backup_operations, last_backup_epoch, last_backup_id,
- operation_count - last_backup_operations AS operations_since_backup
+ operation_count - last_backup_operations AS operations_since_backup $retry_column
  FROM backup_state WHERE singleton=1} );
   unless ( $state ) {
     die $self->{errors}
@@ -476,7 +477,13 @@ sub backup_schedule_input ( $self ) {
       if ( $self->in_transaction || !$dbh->sqlite_get_autocommit ) {
         return {blocked_by => 'active_transaction'};
       }
-      my $state = $self->_read_backup_state( $dbh );
+      if ( $self->{backup_running} ) {
+        return {blocked_by => 'backup_running'};
+      }
+      my $state = $self->_read_backup_state( $dbh, 1 );
+      if ( defined $self->{pending_retry} ) {
+        $state->{retry_after_epoch} = $self->{pending_retry};
+      }
       unless ( defined $state->{last_backup_epoch} ) {
         ( $state->{created_on} ) = $dbh->selectrow_array(
                      'SELECT created_on FROM database_info WHERE singleton=1' );
@@ -488,6 +495,44 @@ sub backup_schedule_input ( $self ) {
         }
       }
       return {%$state, config => $self->{config}};
+    } );
+}
+
+# A failed snapshot may coincide with an unwritable profile. Keep a
+# writer-local deadline as a fallback until the database accepts the update.
+sub record_backup_retry ( $self, $deadline ) {
+  return $self->{errors}->guard(
+    'backup retry',
+    sub {
+      $self->_require_writer;
+      if ( $self->in_transaction || $self->{incident} ) {
+        die $self->{errors}->failure( 'backup_state_invalid',
+                       "Cannot schedule a retry while writes are suspended\n" );
+      }
+      unless (    defined $deadline
+               && !ref $deadline
+               && $deadline =~ /\A[0-9]+\z/ )
+      {
+        die $self->{errors}
+            ->failure( 'options_invalid', "Invalid backup retry deadline\n" );
+      }
+      local $self->{backup_running} = 1;
+      $self->{pending_retry} = $deadline;
+      $self->_transaction(
+        $self->{dbh},
+        sub {
+          my $updated =
+              $self->{dbh}->do(
+                'UPDATE backup_state SET retry_after_epoch=? WHERE singleton=1',
+                undef, $deadline );
+          unless ( $updated == 1 ) {
+            die $self->{errors}
+                ->failure( 'backup_state_invalid', "Missing backup state\n" );
+          }
+          return {ok => 1};
+        } );
+      delete $self->{pending_retry};
+      return 1;
     } );
 }
 
@@ -1571,16 +1616,19 @@ sub _maintain ( $self, $operation ) {
     } );
 }
 
-sub backup ( $self ) {
+sub backup ( $self, %options ) {
   if ( $self->in_transaction ) {
     die $self->{errors}->failure( 'transaction_active',
                                   "Cannot backup during a transaction\n" );
   }
-  return
-      $self->{errors}->guard(
-                  "backup",
-                  sub { $self->_require_writer; return $self->_backup_snapshot }
-      );
+  if ( $self->{backup_running} ) { die "Backup already running\n"; }
+  local $self->{backup_running} = 1;
+  return $self->{errors}->guard(
+    'backup',
+    sub {
+      $self->_require_writer;
+      return $self->_backup_snapshot( $options{clock} );
+    } );
 }
 
 sub backup_status ( $self ) {
@@ -1714,7 +1762,7 @@ sub _check_next_backup ( $self, $dbh, $status = undef ) {
   warn $message;
 }
 
-sub _backup_snapshot ( $self ) {
+sub _backup_snapshot ( $self, $clock = undef ) {
   my $dbh    = $self->{dbh} // $self->{working};
   my $errors = $self->{errors};
   unless ( $dbh ) {
@@ -1817,6 +1865,13 @@ sub _backup_snapshot ( $self ) {
   my $verified = $self->_validate( $copy, 1 );
   $copy->disconnect;
   my ( $seconds, $micros ) = gettimeofday();
+
+  if ( defined $clock ) {
+    $seconds = $clock->();
+    unless ( defined $seconds && !ref $seconds && $seconds =~ /\A[0-9]+\z/ ) {
+      die $errors->failure( 'options_invalid', "Invalid backup clock\n" );
+    }
+  }
   my $stamp = strftime( '%Y%m%d-%H%M%S', gmtime $seconds );
   my $path  = sprintf( '%s/hbclient-%s-%06d.db', $directory, $stamp, $micros );
 
@@ -1860,6 +1915,8 @@ sub _backup_snapshot ( $self ) {
         return {ok => 1};
       } );
   }
+
+  delete $self->{pending_retry};
 
   # Only previously observed snapshots may be retired. Leave the new
   # snapshot intact even if the clock moved backwards or cleanup fails.

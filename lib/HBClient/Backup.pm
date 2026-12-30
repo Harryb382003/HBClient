@@ -24,7 +24,9 @@ sub status ( $self ) {
   my $state = $self->{db}->backup_schedule_input;
   if ( my $blocker = $state->{blocked_by} ) {
     my $disposition =
-        $blocker eq 'active_transaction' ? 'DEFERRED' : 'SUSPENDED';
+        ( $blocker eq 'active_transaction' || $blocker eq 'backup_running' )
+        ? 'DEFERRED'
+        : 'SUSPENDED';
     return {
             disposition => $disposition,
             blocked_by  => $blocker,
@@ -57,26 +59,75 @@ sub status ( $self ) {
     unless ( $operations_remaining ) { push @reasons, 'operations'; }
   }
 
+  my $retry_wait = 0;
+  if ( defined $state->{retry_after_epoch} ) {
+    $retry_wait = max( 0, $state->{retry_after_epoch} - $now );
+  }
   my $disposition = 'WAITING';
-  if    ( @reasons )                  { $disposition = 'DUE'; }
+  if    ( @reasons ) { $disposition = $retry_wait ? 'RETRY_WAIT' : 'DUE'; }
   elsif ( !$interval && !$threshold ) { $disposition = 'DISABLED'; }
   return {
           %$state,
-          disposition          => $disposition,
-          due                  => @reasons ? 1 : 0,
-          reasons              => \@reasons,
-          checked_epoch        => $now,
-          baseline_epoch       => $baseline,
-          elapsed_seconds      => $elapsed,
-          backup_interval      => $interval,
-          backup_operations    => $threshold,
-          deadline_epoch       => $deadline,
-          seconds_remaining    => $seconds_remaining,
-          overdue_seconds      => $overdue_seconds,
-          operations_remaining => $operations_remaining};
+          disposition             => $disposition,
+          due                     => $disposition eq 'DUE' ? 1 : 0,
+          retry_seconds_remaining => $retry_wait,
+          backup_retry_interval   => $config->get( 'backup_retry_interval' ),
+          reasons                 => \@reasons,
+          checked_epoch           => $now,
+          baseline_epoch          => $baseline,
+          elapsed_seconds         => $elapsed,
+          backup_interval         => $interval,
+          backup_operations       => $threshold,
+          deadline_epoch          => $deadline,
+          seconds_remaining       => $seconds_remaining,
+          overdue_seconds         => $overdue_seconds,
+          operations_remaining    => $operations_remaining};
 }
 
 sub due ( $self ) {
   return $self->status->{due};
+}
+
+# One application tick can publish at most one snapshot, even when both
+# triggers are due. The writer owns the baseline and the shared retry gate.
+sub run ( $self ) {
+  my $status = $self->status;
+  unless ( $status->{due} ) { return {%$status, attempted => 0}; }
+
+  my $path    = eval { $self->{db}->backup( clock => $self->{clock} ) };
+  my $failure = $@;
+  if ( defined $path ) {
+    return {
+            disposition => 'COMPLETED',
+            attempted   => 1,
+            reasons     => $status->{reasons},
+            path        => $path};
+  }
+
+  # DB::backup already logged the cause. Do not retry into a suspended
+  # writer or carry a delay over a newly recorded successful baseline.
+  my $current = $self->status;
+  if ( $current->{blocked_by}
+       || ( $current->{last_backup_id} // '' ) ne
+       ( $status->{last_backup_id} // '' ) )
+  {
+    return {
+            disposition => 'FAILED',
+            attempted   => 1,
+            reasons     => $status->{reasons},
+            message     => "$failure",
+            blocked_by  => $current->{blocked_by}};
+  }
+  my $deadline = $current->{checked_epoch} + $status->{backup_retry_interval};
+  my $saved    = eval { $self->{db}->record_backup_retry( $deadline ) };
+  my $result = {
+                disposition       => 'FAILED',
+                attempted         => 1,
+                reasons           => $status->{reasons},
+                message           => "$failure",
+                retry_after_epoch => $deadline,
+                retry_persisted   => $saved ? 1 : 0};
+  unless ( $saved ) { $result->{retry_error} = "$@"; }
+  return $result;
 }
 1;

@@ -29,9 +29,11 @@ Create `HBClient::Backup->new(db => $db)` for the open writer. It uses the profi
 - DUE means the interval elapsed or the committed operation threshold was reached. Simultaneous triggers produce one decision with both reasons. WAITING means neither enabled threshold has been reached. DISABLED means both periodic triggers are zero.
 - DEFERRED avoids reading uncommitted activity during a transaction. SUSPENDED covers independent readers, inherited handles and detected external modifications awaiting review. The blocked_by field explains the decision.
 
-The default interval is 24 hours, including idle time. The first deadline uses the database creation timestamp until there is a verified backup. The default activity threshold is 10,000 operations. Zero disables either trigger independently and leaves its countdown undefined. Polling never writes a snapshot or advances the baseline. An overdue backup remains due across restarts and failed attempts until a successful backup updates the scheduling state.
+The default interval is 24 hours, including idle time. The first deadline uses the database creation timestamp until there is a verified backup. The default activity threshold is 10,000 operations. Zero disables either trigger independently and leaves its countdown undefined. Checking status never writes a snapshot or advances the baseline. An overdue backup remains due across restarts and failed attempts until a successful backup updates the scheduling state.
 
-Automatic execution, retry timing and startup, import and recovery event integration are pending. The scheduler does not install a timer or replace the writer's external-change checks.
+Call `$scheduler->run` on each application tick. It returns the decision with attempted set to zero when no work can start. When due, it attempts one backup for all outstanding triggers, including missed intervals. COMPLETED includes the snapshot path and reasons. Other checks on that writer defer during execution. The scheduler installs no timer. Startup, import and recovery triggers remain pending.
+
+FAILED includes the error message. While the writer remains eligible and its baseline is unchanged, the scheduler saves a retry deadline measured from failure (default 15 minutes). RETRY_WAIT reports the remaining seconds and outstanding reasons. Additional activity cannot bypass the delay. If saving the deadline fails, retry_persisted is false and retry_error describes why. The delay then lasts only in memory and may be lost on restart. A successful manual backup clears the delay.
 
 ### Planned retention changes
 
