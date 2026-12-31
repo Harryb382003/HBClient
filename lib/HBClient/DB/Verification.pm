@@ -121,6 +121,13 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
             $reason = 'Invalid ih';
           } elsif ( ref $batch->{$ih} ne 'HASH' ) {
             $reason = 'Expected a dataset hash';
+          } elsif (
+                    defined $batch->{$ih}{ih_v2}
+                    && (    length( $ih ) != 40
+                         || ref $batch->{$ih}{ih_v2}
+                         || $batch->{$ih}{ih_v2} !~ /\A[0-9a-f]{64}\z/ ) )
+          {
+            $reason = 'Invalid hybrid ih_v2';
           } else {
             next;
           }

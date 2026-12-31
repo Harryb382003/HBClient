@@ -130,6 +130,6 @@ eval { $backup_db->backup };
 like $@, qr/Backup directory/, 'failed backup propagated';
 @isolated = records( "$other/logs/errors.log" );
 is $isolated[-2]{condition}, 'backup_failed', 'failed backup classified';
-is $backup_db->verify->{schema_version}, 5,   'database still usable';
+is $backup_db->verify->{schema_version}, 6,   'database still usable';
 $backup_db->close;
 done_testing;

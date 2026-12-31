@@ -19,7 +19,7 @@ my $db = HBClient::DB::Core->new(
 eval { $db->backup_state };
 like $@, qr/Database closed/, 'state requires an open connection';
 my $identity = $db->db_create;
-is $identity->{schema_version}, 5, 'scheduling migration installed';
+is $identity->{schema_version}, 6, 'scheduling migration installed';
 my $initial = {
                operation_count         => 0,
                last_backup_operations  => 0,

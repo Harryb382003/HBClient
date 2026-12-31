@@ -14,8 +14,9 @@ copy( 'share/migrations/0002_backup_state.sql',     $migrations ) or die $!;
 copy( 'share/migrations/0003_backup_retry.sql',     $migrations ) or die $!;
 copy( 'share/migrations/0004_backup_events.sql',    $migrations ) or die $!;
 copy( 'share/migrations/0005_backup_retention.sql', $migrations ) or die $!;
-open my $sql, '>', "$migrations/0006_growth.sql" or die $!;
-print $sql 'CREATE TABLE expanded AS SELECT zeroblob(262144) AS data;';
+copy( "share/migrations/0006_torrents.sql",         $migrations ) or die $!;
+open my $sql, '>', "$migrations/0007_growth.sql" or die $!;
+print $sql 'CREATE TABLE expanded AS SELECT zeroblob(1048576) AS data;';
 close $sql;
 
 for my $case (
@@ -72,10 +73,10 @@ for my $case (
       $retry  = 1;
       $status = $db->initialize;
     }
-    is $status->{schema_version}, 6, 'upgrade committed';
+    is $status->{schema_version}, 7, 'upgrade committed';
     is
         scalar $db->{dbh}
-        ->selectrow_array( 'SELECT length(data) FROM expanded' ), 262144,
+        ->selectrow_array( 'SELECT length(data) FROM expanded' ), 1048576,
         'new data intact';
     $db->close;
   };
@@ -102,7 +103,7 @@ subtest 'restoring an older schema' => sub {
   my $updated = $restore->initialize( restore => $snapshot );
   is $updated->{database_id}, $status->{database_id},
       'restored original database';
-  is $updated->{schema_version}, 6,
+  is $updated->{schema_version}, 7,
       'staged upgrade succeeds after space returns';
   ok !-e "$target/backups", 'no redundant copy during restore';
   $restore->close;
@@ -139,7 +140,7 @@ my %operations = (
     ++$writes;
     $dbh->do( 'INSERT INTO items VALUES(?,?)', undef, $key, $row->{n} );
     if ( $mode eq 'large' ) {
-      $dbh->do( 'INSERT INTO extra VALUES(zeroblob(262144))' );
+      $dbh->do( 'INSERT INTO extra VALUES(zeroblob(1048576))' );
     }
     return 1;
   },
