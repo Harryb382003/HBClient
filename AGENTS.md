@@ -6,8 +6,10 @@
 - Use descriptive variable and method names. Familiar names such as $ih, $hbid, $db, $dbh, $sth, $md5, $uuid and obvious loop counters are fine.
 - Prefer “unless ( $database_exists ) { ... }” for simple negative conditions. Use explicit blocks. When a block has multiple failure paths, put each condition first in an explicit if or unless block, with die inside. Reserve trailing conditionals for isolated simple guards where they improve readability. Avoid clever expressions, nested ternaries and long call chains.
 - Separate stages of longer routines with descriptive section comments. Explain intent, especially deferred work, recovery decisions and seemingly incomplete data.
-- Use ih for the content-derived torrent identity, independent of HBClient. HBClient may calculate it or obtain it from another source.
-- Reserve hbid exclusively for the persistent internal torrent ID assigned by HBClient. Independent installations may assign different hbid values to the same ih. Use descriptive identifiers for other entities.
+- Use ih as the authoritative content-derived torrent identity across all acquisition sources. HBClient may calculate it or receive it. Use hbid to identify a specific occurrence of that identity.
+- Every known ih must have at least one hbid and may have several. Each hbid belongs to one ih and is unique within the HBClient installation. Independent installations may assign different numbers. Reserve hbid for occurrences.
+- An occurrence can exist without a physical .torrent file, a payload or complete metadata. Enrich it as information arrives. Repeated observations of the same occurrence should preserve its hbid.
+- Establish the first occurrence together with its ih. Consolidation may retire redundant occurrences but must preserve at least one for each retained ih. Removing a torrent from active operation must preserve its participation history.
 - Never normalize, repair or change case of an ih. Validate exact lowercase ASCII hexadecimal length by version (40 for v1, 64 for v2). Only explicit user-entered v1 tokens may have surrounding ASCII whitespace stripped. Reject invalid records individually with diagnostic context.
 - Rank metadata key usage by distinct torrent identities. Track physical copies separately.
 - HBClient is standalone. QBTL and qBittorrent are references and import sources. Keep SQL and schema migrations in HBClient::DB::Core. Keep filesystem payload operations, network calls, business decisions and UI outside it.
@@ -29,3 +31,19 @@
 - A file boundary need not create a new object or call layer. DB/*.pm files contribute methods to HBClient::DB::Core and share its connection, transaction and lock ownership. Avoid forwarding methods or inheritance solely for organization. A substantial independent stage may merit extraction even with a single caller when it makes a long operation easier to follow.
 - In each module put new() first when present, then public subroutines in alphabetical order, then a separate alphabetical block of private _subroutines. Keep intent comments with their subroutines.
 - Start use declarations with use v5.40; and use common::sense; in that order. Separate groups with a blank line. Alphabetize Perl modules and pragmas together, then alphabetize repository packages in their own group.
+
+## BitTorrent vocabulary and key classification
+
+- Start the torrent model with the metainfo specification. Extend it through additional fields or related tables. Keep the same vocabulary across SQL, Perl variables, hash keys, documentation and user-facing descriptions.
+- Preserve exact bencoded key bytes, spelling, case and dictionary context on input, storage and output. For implementation identifiers use underscores for spaces and hyphens where necessary (piece length → piece_length, announce-list → announce_list). Never silently merge keys whose implementation names collide. Use context to distinguish repeated names such as length.
+- Classify by key and context. CORE covers the base v1 and v2 specifications. EXTENSION covers identified extensions, with their source recorded. OBSERVED covers encountered keys whose meaning or authority has not been established. HBC covers values calculated, assigned or maintained by HBClient, including ih, hbid and file_count. Describe how each HBC field is obtained instead of creating separate derived and internal categories.
+- Distinguish key classification from value availability, requiredness, edit permission and SQL storage. Keep incomplete discoveries possible. Preserve unknown keys and tally them by distinct ih. Separate dynamic dictionary entries and importer-generated labels from actual metainfo keys.
+
+## Payloads, references and participation
+
+- Keep three independent nouns. A torrent (ih) describes expected content. An occurrence (hbid) identifies an instance of that torrent. A payload is actual data on disk and may be discovered before any matching torrent. Distinguish the .torrent keeper from the payload.
+- Model the payload pointer stack as relational references. Multiple occurrences, even across different ih, may share all or part of a payload. Count distinct current referring hbid values on demand. References can be released in any order. Pausing or losing access never releases them.
+- Map expected manifest entries to observed files individually. Protect shared files even across different payload groupings, mapped names and overlapping directories. Equal content alone does not establish shared physical storage. A candidate match is not proof of verification.
+- Removing an occurrence from service releases only its own active references. Preserve participation history separately from current payload evidence. Distinguish a previously removed torrent from one never loaded. Ignoring a prompt leaves disk and client state alone while accounting continues.
+- Zero remaining references establishes eligibility only. Require separate deletion authorization and recheck references, file identity and availability before acting. Defer uncertain cases. Never cascade a database deletion into filesystem removal.
+- Record observed size, verification and completion independently of transfer counters. A fully verified payload may have zero bytes downloaded by HBClient. Verify against each torrent's own layout and piece requirements. Keep actual transfers attributable to the client session and occurrence, with separate tracker reporting state. Never infer traffic from existing data or multiply it by the number of trackers.
