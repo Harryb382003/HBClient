@@ -1,0 +1,104 @@
+use v5.40;
+use common::sense;
+
+use Digest::MD5 qw(md5_hex);
+use feature     qw(signatures);
+use JSON::PP;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use HBClient::Torrent::Bencode;
+use QBTL::Local::Parser;
+use QBTL::Process::FileIO ();
+
+# Supply NUL-separated absolute paths on stdin. Load QBTL via -I.
+# Compare parser work on identical stable bytes, rotating first position.
+my ( %counts, %seen, %whole, %identities, %elapsed, %errors, %hybrids );
+my $parser = QBTL::Local::Parser->new;
+my @order  = qw(qbtl shallow deep);
+local $/ = "\0";
+my $started = clock_gettime( CLOCK_MONOTONIC );
+while ( my $path = <STDIN> ) {
+  chomp $path;
+  unless ( $path =~ /\.torrent\z/i ) { next; }
+  ++$counts{paths};
+  my @stat = lstat $path;
+  unless ( @stat && -f _ ) { ++$counts{unavailable}; next; }
+  my $id = "$stat[0]:$stat[1]";
+  if ( $seen{$id} ) { ++$counts{aliases}; next; }
+  my $start = clock_gettime( CLOCK_MONOTONIC );
+  my $read  = QBTL::Process::FileIO::read_file( $path );
+  $elapsed{read} += clock_gettime( CLOCK_MONOTONIC ) - $start;
+  unless ( $read->{ok} ) { ++$counts{unreadable}; next; }
+  $seen{$id} = 1;
+  my $bytes = $read->{bytes};
+  $counts{bytes} += length $bytes;
+  ++$counts{files};
+  $start = clock_gettime( CLOCK_MONOTONIC );
+  my $first_copy = !$whole{md5_hex( $bytes )}++;
+  $elapsed{md5} += clock_gettime( CLOCK_MONOTONIC ) - $start;
+  my %results;
+
+  # Substitute only the already measured disk read in QBTL's parse_file.
+  {
+    no warnings 'redefine';
+    local *QBTL::Process::FileIO::read_file = sub { return $read; };
+    for my $mode ( @order ) {
+      $start = clock_gettime( CLOCK_MONOTONIC );
+      my $data =
+            $mode eq 'qbtl'
+          ? $parser->parse_file( $path )
+          : HBClient::Torrent::Bencode->decode( $bytes, mode => $mode );
+      my $ok     = $data->{ok};
+      my $ih     = $data->{ih} // $data->{hash};
+      my $alias  = $data->{ih_v2};
+      my $issue  = $mode eq 'qbtl' ? 'invalid' : $data->{problem};
+      my $layers = $data->{missing_piece_layers};
+      undef $data;
+      my $seconds = clock_gettime( CLOCK_MONOTONIC ) - $start;
+      $elapsed{$mode} += $seconds;
+      if ( $first_copy ) { $elapsed{"unique_$mode"} += $seconds; }
+      $results{$mode} =
+          {ok => $ok, ih => $ih, time => $seconds, alias => $alias};
+      if   ( $ok ) { ++$counts{"ok_$mode"}; }
+      else         { ++$errors{$mode}{$issue}; }
+      if ( $layers ) { ++$counts{missing_layers}; }
+    }
+  }
+  push @order, shift @order;
+  my ( $baseline, $light, $full ) = @results{qw(qbtl shallow deep)};
+  if ( $baseline->{ok} && $light->{ok} ) {
+    ++$counts{compared};
+    if (    $baseline->{ih} ne $light->{ih}
+         && $baseline->{ih} ne ( $light->{alias} // '' ) )
+    {
+      ++$counts{mismatch};
+    }
+  } elsif ( !!$baseline->{ok} != !!$light->{ok} ) {
+    ++$counts{disagree};
+  }
+  if (
+       $full->{ok}
+       && (   !$light->{ok}
+            || $full->{ih} ne $light->{ih}
+            || ( $full->{alias} // '' ) ne ( $light->{alias} // '' ) ) )
+  {
+    ++$counts{mode_mismatch};
+  }
+  if ( $light->{ok} ) {
+    if     ( $light->{alias} ) { ++$hybrids{$light->{ih}}; }
+    unless ( $identities{$light->{ih}}++ ) {
+      $elapsed{representatives} += $full->{time};
+      unless ( $full->{ok} ) { ++$counts{failed_representatives}; }
+    }
+  }
+  if ( $counts{files} % 10000 == 0 ) { warn "$counts{files} files\n"; }
+}
+$elapsed{wall} = clock_gettime( CLOCK_MONOTONIC ) - $started;
+say JSON::PP->new->canonical->pretty->encode(
+                                      {
+                                       counts     => \%counts,
+                                       seconds    => \%elapsed,
+                                       errors     => \%errors,
+                                       unique_md5 => scalar( keys %whole ),
+                                       unique_ih  => scalar( keys %identities ),
+                                       hybrid_ih  => scalar( keys %hybrids )} );

@@ -34,3 +34,7 @@
 - [ ] Keep inverted recovery torrent-centric. Use manifest indexes to screen filesystem observations, allowing for renames, merged directories and zero-byte placeholders. Discard unrelated observations without building a permanent filesystem catalog.
 - [ ] Protect individual files through a pointer stack. List referring ih and hbid values, including multiple occurrences of the same ih. Derive protection from current references and recheck before destructive operations. A historical association alone cannot lock a file indefinitely.
 - [ ] Preserve participation and deliberate removal history independently of disk observations. Distinguish an unseen torrent, an intentional removal and an expected client entry lost during recovery. Never infer user intent from a missing file.
+
+## Database injection
+
+- [ ] Before implementing the torrent database writer, review QBTL commit `5a9a88b` and the last pre-rewrite version of `lib/QBTL/DB.pm` at `011ea3e^`. Compare `replace_torrent_payload_files()`, `replace_torrent_info_fields()` and `replace_torrent_trackers()` with their callers in `Process/Metadata.pm`. Identify reusable validation, ordering and replacement behavior. Keep the first injector scoped to HBClient's three foundational tables and defer tracker and supplemental metadata storage.

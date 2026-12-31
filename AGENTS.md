@@ -47,3 +47,8 @@
 - Removing an occurrence from service releases only its own active references. Preserve participation history separately from current payload evidence. Distinguish a previously removed torrent from one never loaded. Ignoring a prompt leaves disk and client state alone while accounting continues.
 - Zero remaining references establishes eligibility only. Require separate deletion authorization and recheck references, file identity and availability before acting. Defer uncertain cases. Never cascade a database deletion into filesystem removal.
 - Record observed size, verification and completion independently of transfer counters. A fully verified payload may have zero bytes downloaded by HBClient. Verify against each torrent's own layout and piece requirements. Keep actual transfers attributable to the client session and occurrence, with separate tracker reporting state. Never infer traffic from existing data or multiply it by the number of trackers.
+
+## Processing cost and reuse
+
+- Defer expensive work until its results are needed. Apply inexpensive filters before deeper processing. Once data has been acquired or calculated, reuse it while it remains trustworthy. Avoid redundant reads, decoding, hashing, traversal and database queries.
+- Choose retention lifetime according to likely reuse and storage cost. Keep transient results in memory when they serve the current pass. Persist useful results across runs when they can be validated cheaply. Document intentional deferrals and what later stage will supply the missing information.
