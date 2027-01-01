@@ -13,6 +13,17 @@
 # Positive integer. An explicitly submitted single batch remains atomic.
 # sql_batch_size = 100
 
+[injector]
+
+# Stop before either positive integer limit would be exceeded.
+# One dataset includes all intended changes for a single ih.
+# maximum_batch_datasets = 100
+
+# Count planned row writes, including occurrences and manifest entries.
+# Larger individual torrents run alone, intact. This does not set the
+# backup operation counter or the database's automatic SQL batch size.
+# maximum_batch_operations = 10000
+
 [backup]
 
 # Target number of managed backup pairs to keep. Use a positive integer.

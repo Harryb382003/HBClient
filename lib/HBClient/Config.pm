@@ -12,18 +12,20 @@ use HBClient::Utils qw(duration_seconds);
 # Names are unique across sections so runtime overrides stay flat.
 # Each definition supplies the section, default and accepted value type.
 my %settings = (
-         sql_batch_size        => [ 'database', 100,   'positive integer' ],
-         backup_qty            => [ 'backup',   3,     'positive integer' ],
-         backup_interval       => [ 'backup',   '24h', 'duration' ],
-         backup_operations     => [ 'backup',   10000, 'nonnegative integer' ],
-         backup_on_startup     => [ 'backup',   1,     'boolean' ],
-         backup_after_import   => [ 'backup',   1,     'boolean' ],
-         backup_after_recovery => [ 'backup',   1,     'boolean' ],
-         backup_retry_interval => [ 'backup',   '15m', 'positive duration' ],
-         early_rotation        => [ 'backup',   1,     'boolean' ],
-         minimum_retained      => [ 'backup',   2,     'integer >= 2' ],
-         space_multiplier      => [ 'backup',   1.5,   'number >= 1' ],
-         reserve_percent       => [ 'storage',  2,     'percentage below 100' ],
+      maximum_batch_datasets   => [ 'injector', 100,   'positive integer' ],
+      maximum_batch_operations => [ 'injector', 10000, 'positive integer' ],
+      sql_batch_size           => [ 'database', 100,   'positive integer' ],
+      backup_qty               => [ 'backup',   3,     'positive integer' ],
+      backup_interval          => [ 'backup',   '24h', 'duration' ],
+      backup_operations        => [ 'backup',   10000, 'nonnegative integer' ],
+      backup_on_startup        => [ 'backup',   1,     'boolean' ],
+      backup_after_import      => [ 'backup',   1,     'boolean' ],
+      backup_after_recovery    => [ 'backup',   1,     'boolean' ],
+      backup_retry_interval    => [ 'backup',   '15m', 'positive duration' ],
+      early_rotation           => [ 'backup',   1,     'boolean' ],
+      minimum_retained         => [ 'backup',   2,     'integer >= 2' ],
+      space_multiplier         => [ 'backup',   1.5,   'number >= 1' ],
+      reserve_percent          => [ 'storage',  2,     'percentage below 100' ],
 );
 my %sections = map { $_->[0] => 1 } values %settings;
 

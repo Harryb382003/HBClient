@@ -1,0 +1,109 @@
+use v5.40;
+use common::sense;
+
+use Digest::MD5 qw(md5_hex);
+use JSON::PP;
+use List::Util  qw(max sum0);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use HBClient::Injector::Batch;
+use HBClient::Torrent::Bencode;
+
+# Read NUL-delimited paths. Retain costs and identities only. No SQL or
+# payload access. Each accepted ih models one new keeper and its manifest.
+my $planner = HBClient::Injector::Batch->new;
+my ( %seen, %physical, %hashes, %work, %counts, %issues );
+my $start = clock_gettime( CLOCK_MONOTONIC );
+while ( 1 ) {
+  my $path = do { local $/ = "\0"; scalar <STDIN> };
+  unless ( defined $path ) { last; }
+  $path =~ s/\x00\z//;
+  unless ( $path =~ /\.torrent\z/i ) { next; }
+  ++$counts{paths};
+  my @before = lstat $path;
+  unless ( @before && -f _ ) { ++$counts{unavailable}; next; }
+  my $id = "$before[0]:$before[1]";
+  if     ( $physical{$id} )                  { ++$counts{alias};      next; }
+  unless ( open my $handle, '<:raw', $path ) { ++$counts{unreadable}; next; }
+  else {
+    my $bytes = do { local $/; <$handle> };
+    my @after = stat $handle;
+    unless (    close $handle
+             && @after
+             && defined $bytes
+             && length( $bytes ) == $before[7]
+             && !grep { $before[$_] != $after[$_] } ( 0, 1, 7, 9, 10 ) )
+    {
+      ++$counts{unstable};
+      next;
+    }
+    $physical{$id} = 1;
+    ++$counts{read};
+    if ( $seen{md5_hex( $bytes )}++ ) { next; }
+    my $data = HBClient::Torrent::Bencode->decode( $bytes, mode => 'deep' );
+    unless ( $data->{ok} ) {
+      ++$issues{$data->{problem}};
+      if ( $data->{ih} ) { $hashes{$data->{ih}} = 1; }
+      next;
+    }
+    my $ih = $data->{ih};
+    $hashes{$ih} = 1;
+    if ( exists $work{$ih} ) { next; }
+    $work{$ih} =
+        $planner->required_operations(
+                                       {
+                                        torrent     => $data->{info},
+                                        occurrences => [ {path => $path} ],
+                                        files       => $data->{files}} );
+  }
+}
+unless ( keys %work ) { die "No usable manifests\n"; }
+my $summary = {
+               inventory           => \%counts,
+               errors_per_encoding => \%issues,
+               distinct_md5        => scalar keys %seen,
+               identities          => scalar keys %hashes,
+               datasets            => scalar keys %work,
+               operations          => sum0( values %work ),
+               acquisition_seconds => clock_gettime( CLOCK_MONOTONIC ) - $start
+};
+for my $limit ( 9223372036854775807, 10000, 5000 ) {
+  my $builder =
+      HBClient::Injector::Batch->new( maximum_batch_operations => $limit );
+  my @times;
+  my $plan;
+  for ( 1 .. 21 ) {
+    my $begin = clock_gettime( CLOCK_MONOTONIC );
+    $plan = $builder->plan( \%work );
+    push @times, 1000 * ( clock_gettime( CLOCK_MONOTONIC ) - $begin );
+  }
+  my @batches = @{$plan->{batches}};
+  my ( @oversized, @normal, %planned );
+  for my $batch ( @batches ) {
+    my @keys = @{$batch->{keys}};
+    unless (    @keys
+             && @keys <= 100
+             && $batch->{operations} == sum0( @work{@keys} ) )
+    {
+      die "Invalid batch\n";
+    }
+    for my $ih ( @keys ) {
+      if ( $planned{$ih}++ ) { die "Duplicate dataset\n"; }
+    }
+    if ( $batch->{operations} > $limit ) {
+      unless ( @keys == 1 && $batch->{oversized} ) {
+        die "Oversized torrent shared a batch\n";
+      }
+      push @oversized, $batch->{operations};
+    } else {
+      push @normal, $batch->{operations};
+    }
+  }
+  unless ( keys( %planned ) == keys( %work ) ) { die "Missing datasets\n"; }
+  $summary->{plans}{$limit} = {
+                               batches         => scalar @batches,
+                               largest_regular => max( @normal ),
+                               oversized => [ sort { $b <=> $a } @oversized ],
+                               median_ms => ( sort { $a <=> $b } @times )[10]};
+}
+say JSON::PP->new->pretty->canonical->encode( $summary );

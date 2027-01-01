@@ -211,3 +211,13 @@ Call `$db->close` explicitly. The writer checks for interference, checkpoints WA
 A detected external change suspends writes and backups and creates hbclient.db.review. Inspect logs/errors.log and use a read-only connection to assess the changes. Preserve the profile and compare it with a trusted snapshot before accepting edits. If accepting the inspected database, close all connections and archive the review marker and any stale checksum outside the profile. The next writer will perform full validation. Otherwise recover a verified snapshot into a separate profile.
 
 These checks detect accidental changes at checkpoints. They cannot exclude uncooperative writers during shutdown or authenticate files against someone able to replace both database and digest.
+
+## Planning injector batches
+
+Configure `maximum_batch_datasets` (100) and `maximum_batch_operations` (10,000) under `[injector]`. Both require positive integers. Pass the profile's config object to `HBClient::Injector::Batch->new(config => $config, errors => $errors)`. The planner never opens a database.
+
+For each ih, call `required_operations($changes)` with only the planned writes. An optional `torrent` hash counts once and each entry in the optional `occurrences` and `files` arrays counts once. Omit unchanged rows and skip zero-work datasets. Pass the resulting ih-to-count map to `plan(\%work)`. Its report contains `rejected` and ordered `batches`. Each batch has `keys` (sorted ih values), `operations` and an `oversized` flag. Adding a dataset that exceeds either limit starts a new batch. A single oversized dataset stays intact in its own batch.
+
+The caller retains the original datasets. Submit each planned subset to `verified_batch` as one transaction. The separate `sql_batch_size` applies to automatic database splitting via `verified_batches`. Planned row counts do not change backup accounting.
+
+For a read-only estimate of a fresh import, pipe NUL-separated .torrent paths to Perlbrew's `perl -Ilib DEV/bin/benchmark-injector`. It models one keeper per successfully decoded identity, compares three operation limits and reports median planning time over 21 passes. It never writes torrent records.

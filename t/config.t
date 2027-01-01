@@ -17,18 +17,20 @@ sub write_config ( $file, $text ) {
   close $out or die $!;
 }
 my %defaults = (
-                 sql_batch_size        => 100,
-                 backup_qty            => 3,
-                 backup_interval       => 86400,
-                 backup_operations     => 10000,
-                 backup_on_startup     => 1,
-                 backup_after_import   => 1,
-                 backup_after_recovery => 1,
-                 backup_retry_interval => 900,
-                 early_rotation        => 1,
-                 minimum_retained      => 2,
-                 space_multiplier      => 1.5,
-                 reserve_percent       => 2 );
+                 maximum_batch_datasets   => 100,
+                 maximum_batch_operations => 10000,
+                 sql_batch_size           => 100,
+                 backup_qty               => 3,
+                 backup_interval          => 86400,
+                 backup_operations        => 10000,
+                 backup_on_startup        => 1,
+                 backup_after_import      => 1,
+                 backup_after_recovery    => 1,
+                 backup_retry_interval    => 900,
+                 early_rotation           => 1,
+                 minimum_retained         => 2,
+                 space_multiplier         => 1.5,
+                 reserve_percent          => 2 );
 my $config = HBClient::Config->new( root => $root );
 for my $name ( sort keys %defaults ) {
   is $config->get( $name ), $defaults{$name}, "default $name";
