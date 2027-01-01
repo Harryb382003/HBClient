@@ -20,15 +20,15 @@ is $before->{schema_version}, 7, 'prior profile';
 my $ih    = 'b' x 40;
 my $table = 'torrent_occurrences';
 my $record = {
-              ih            => $ih,
-              discovered_on => 1,
-              size          => 42,
-              mtime         => 1234567890,
-              source        => 'local',
-              md5           => 'e' x 32,
-              keeper        => 1,
-              path          => 'abc.torrent',
-              volume_uuid   => 'drive'};
+  ih            => $ih,
+  discovered_on => 1,
+  size          => 42,
+  mtime         => 1234567890,
+  source        => 'local',
+  md5           => 'e' x 32,
+
+  path        => 'abc.torrent',
+  volume_uuid => 'drive'};
 $old->transaction(
   sub {
     $old->insert( table => $table, records => [$record] );
@@ -36,11 +36,25 @@ $old->transaction(
                   records => [ {ih => $ih, discovered_on => 1} ] );
     return {ok => 1};
   } );
+$old->{dbh}->do( 'UPDATE torrent_occurrences SET keeper=1' );
 $old->close;
 my $db    = HBClient::DB::Core->new( root => $root );
 my $after = $db->initialize;
-is $after->{schema_version}, 9,                      'upgraded';
+is $after->{schema_version}, 10,                     'upgraded';
 is $after->{database_id},    $before->{database_id}, 'same database';
+is_deeply $db->select(
+                  table  => 'torrent_trackers',
+                  fields => [qw(ih keeper_hbid status tracker_id credential_id)]
+    ),
+    [
+      {
+       ih            => $ih,
+       keeper_hbid   => 1,
+       status        => 'PENDING',
+       tracker_id    => undef,
+       credential_id => undef}
+    ],
+    'legacy keeper preserved without granting participation';
 my $fields = [ keys %$record, qw(hbid inode ctime) ];
 is_deeply $db->select( table => $table, fields => $fields ),
     [ {%$record, hbid => 1, inode => undef, ctime => undef} ],

@@ -24,7 +24,7 @@ my $db      = HBClient::DB::Core->new( root => $root );
 my $profile = $db->initialize;
 is $profile->{database_id}, $original->{database_id},
     'upgrade preserves identity';
-is $profile->{schema_version}, 9, 'torrent schema installed';
+is $profile->{schema_version}, 10, 'torrent schema installed';
 my $dbh = $db->{dbh};
 my ( $first, $hybrid, $alias, $pure, $missing ) =
     ( 'a' x 40, 'b' x 40, 'c' x 64, 'd' x 64, 'e' x 40 );
@@ -34,7 +34,7 @@ q{SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name IN ('torrents',
 is_deeply $indexes,
     [
   sort
-      qw(idx_torrents_v2 idx_torrents_name idx_torrents_dimensions idx_torrents_pieces idx_occurrences_ih idx_occurrences_md5 idx_occurrences_location idx_occurrences_keeper idx_files_length idx_files_path idx_files_filename_length)
+      qw(idx_torrents_v2 idx_torrents_name idx_torrents_dimensions idx_torrents_pieces idx_occurrences_ih idx_occurrences_md5 idx_occurrences_location idx_occurrences_identity idx_files_length idx_files_path idx_files_filename_length)
     ], 'all explicit indexes installed';
 my $occurrence =
     'INSERT INTO torrent_occurrences(ih,discovered_on) VALUES (?,1)';
@@ -80,7 +80,7 @@ $dbh->do(
 "INSERT INTO volumes(volume_uuid,name,discovered_on,last_seen) VALUES('V','Test',1,1)"
 );
 $dbh->do(
-"UPDATE torrent_occurrences SET keeper=1,volume_uuid='V',path='dir/a',md5=? WHERE ih=?",
+"UPDATE torrent_occurrences SET volume_uuid='V',path='dir/a',md5=? WHERE ih=?",
   undef, 'a' x 32, $first );
 $dbh->do( $occurrence, undef, $first );
 my $extra = $dbh->sqlite_last_insert_rowid;
@@ -104,8 +104,7 @@ my @invalid = (
    [ "UPDATE torrents SET ih_v2=? WHERE ih=?",     $pure,    $hybrid ],
    [ "DELETE FROM torrents WHERE ih=?",            $first ],
    [ "DELETE FROM torrent_occurrences WHERE ih=?", $pure ],
-   [ "UPDATE torrent_occurrences SET ih=? WHERE hbid=?",     $pure, $extra ],
-   [ "UPDATE torrent_occurrences SET keeper=1 WHERE hbid=?", $extra ],
+   [ "UPDATE torrent_occurrences SET ih=? WHERE hbid=?", $pure, $extra ],
    [
      "UPDATE torrent_occurrences SET volume_uuid='V',path='dir/a' WHERE hbid=?",
      $extra
@@ -121,7 +120,7 @@ for my $assignment (
 {
   push @invalid, ["UPDATE torrents SET $assignment"];
 }
-for my $assignment ( 'size=-1', 'keeper=2', "path='../a'", "md5='bad'" ) {
+for my $assignment ( 'size=-1', "path='../a'", "md5='bad'" ) {
   push @invalid, ["UPDATE torrent_occurrences SET $assignment"];
 }
 for my $assignment (

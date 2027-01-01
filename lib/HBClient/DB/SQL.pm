@@ -8,6 +8,52 @@ use feature qw(signatures);
 # Only application tables explicitly described here are accessible. Names in
 # prepared statements come from this registry, never from free-form SQL.
 my %tables = (
+  trackers => {
+        key         => [qw(tracker_id)],
+        generated   => 'tracker_id',
+        numeric_key => {tracker_id => 1},
+        immutable   => [qw(discovered_on)],
+        fields      =>
+            [qw(tracker_id name default_credential_id discovered_on last_seen)],
+        update => 1,
+  },
+  tracker_credentials => {
+    key         => [qw(credential_id)],
+    generated   => 'credential_id',
+    numeric_key => {credential_id => 1},
+    immutable   => [qw(tracker_id discovered_on)],
+    fields      => [
+      qw(credential_id tracker_id credential_type secret_ref discovered_on last_seen)
+    ],
+    update => 1,
+  },
+  tracker_endpoints => {
+    key         => [qw(endpoint_id)],
+    generated   => 'endpoint_id',
+    numeric_key => {endpoint_id => 1},
+    immutable   => [qw(scheme hostname port path_template discovered_on)],
+    fields      => [
+      qw(endpoint_id tracker_id scheme hostname port path_template status discovered_on last_seen)
+    ],
+    update => 1,
+  },
+  torrent_announces => {
+                        key         => [qw(hbid field tier position)],
+                        numeric_key => {hbid => 1, tier => 1, position => 1},
+                        immutable   => [qw()],
+                        fields => [qw(hbid field tier position endpoint_id)],
+                        update => 1,
+  },
+  torrent_trackers => {
+    key         => [qw(relationship_id)],
+    generated   => 'relationship_id',
+    numeric_key => {relationship_id => 1},
+    immutable   => [qw(ih discovered_on)],
+    fields      => [
+      qw(relationship_id ih tracker_id keeper_hbid credential_id status discovered_on last_seen)
+    ],
+    update => 1,
+  },
   volumes => {
     key    => ['volume_uuid'],
     fields => [
@@ -29,7 +75,7 @@ my %tables = (
     immutable   => ['ih'],
     numeric_key => {hbid => 1},
     fields      => [
-      qw(hbid ih md5 volume_uuid path size mtime inode ctime keeper source discovered_on last_seen)
+      qw(hbid ih md5 volume_uuid path size mtime inode ctime source discovered_on last_seen)
     ],
     update => 1,
   },
