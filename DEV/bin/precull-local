@@ -9,9 +9,12 @@ use HBClient::DB::Core;
 use HBClient::Errors;
 use HBClient::Injector::Local;
 use HBClient::Injector::Volume;
+use HBClient::Keeper::Selection;
 use HBClient::Source::Core;
 
-unless ( @ARGV ) { die "Supply discovery roots\n"; }
+my $keepers = @ARGV && $ARGV[0] eq '--keepers';
+if     ( $keepers ) { shift @ARGV; }
+unless ( @ARGV )    { die "Supply discovery roots\n"; }
 $| = 1;
 my $root   = tempdir( CLEANUP => 1 );
 my $db     = HBClient::DB::Core->new( root => $root );
@@ -57,6 +60,60 @@ for my $pass ( 1, 2 ) {
   my $rows = $db->select( table => 'torrent_occurrences', fields => ['hbid'] );
   printf "%.2fs acquisition, %.2fs persistence, %d writes, %d retained\n",
       $processed - $found, $saved - $processed, $written, scalar @$rows;
+
+  if ( $keepers ) {
+
+    # Reopen read-only so even an accidental write cannot designate a keeper.
+    $db->close;
+    $db->initialize( read_only => 1 );
+    my $before = $db->select( table  => 'torrent_trackers',
+                              fields => [qw(relationship_id keeper_hbid)] );
+    my %previous =
+        map { $_->{relationship_id} => ( $_->{keeper_hbid} // 0 ) } @$before;
+    my $report = HBClient::Keeper::Selection->plan( $db, $scan, $result );
+    my $after = $db->select( table  => 'torrent_trackers',
+                             fields => [qw(relationship_id keeper_hbid)] );
+    unless ( @$before == @$after && keys %{$report->{plans}} == @$after ) {
+      die "Relationship count changed\n";
+    }
+    my %owners = map { $_->{tracker_id} => $_->{name} }
+        @{$db->select( table => 'trackers', fields => [qw(tracker_id name)] )};
+    my ( %by_owner, %choices, %selected );
+    for my $row ( @$after ) {
+      my $id = $row->{relationship_id};
+      unless ( exists $previous{$id}
+               && $previous{$id} == ( $row->{keeper_hbid} // 0 ) )
+      {
+        die "Keeper changed\n";
+      }
+      my $plan = $report->{plans}{$id};
+      my $pass = $plan->{pass};
+      my $name = $owners{$plan->{tracker_id} // ''} // 'pending';
+      ++$by_owner{$name}{$pass};
+      if ( defined $plan->{proposed_hbid}
+           && $selected{$plan->{proposed_hbid}}++ )
+      {
+        die "Shared private keeper proposal\n";
+      }
+      if ( defined $plan->{reason} ) { ++$choices{$plan->{reason}}; }
+    }
+    for my $name ( sort keys %by_owner ) {
+      say "Keeper $name ",
+          join( ' ',
+                map { "$_=" . ( $by_owner{$name}{$_} // 0 ) }
+                    qw(A B C deferred) );
+    }
+    for my $key ( sort keys %{$report->{counts}} ) {
+      say "Keeper $key $report->{counts}{$key}";
+    }
+    for my $key ( sort keys %choices ) {
+      say "Keeper reason $key $choices{$key}";
+    }
+    say "Keeper proposals ", scalar( keys %selected ),
+        ", unchanged relationships ", scalar( @$after );
+    $db->close;
+    last;
+  }
   $db->close;
 }
 exit( $partial ? 2 : 0 );
