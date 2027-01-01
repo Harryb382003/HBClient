@@ -20,6 +20,7 @@ use HBClient::DB::Backup       ();
 use HBClient::DB::Maintenance  ();
 use HBClient::DB::Recovery     ();
 use HBClient::DB::Schema       ();
+use HBClient::DB::SQL          ();
 use HBClient::DB::Transaction  ();
 use HBClient::DB::Verification ();
 use HBClient::Errors;

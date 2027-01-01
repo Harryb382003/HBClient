@@ -1,0 +1,52 @@
+# Local profile configuration and secrets
+.hbclientrc
+.hbclientrc.*
+hbclientrc
+.env
+.env.*
+!.env.example
+!share/hbclientrc.example
+
+# SQLite profiles, journals, checksums, review markers and snapshots
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+backups/
+hbclient.lock
+.rotation.lock
+
+# Logs and temporary runtime data, including DEV/errors.log
+logs/
+*.log
+*.log.*
+tmp/
+*.tmp
+*.bak
+*.old
+
+# Local torrent inventory, client state and payload directories
+*.[tT][oO][rR][rR][eE][nN][tT]
+*.fastresume
+BT_backup/
+torrents/
+payloads/
+queued_for_deletion/
+queued_for_restoration/
+problem_torrents/
+
+# macOS, editor and Perl tooling
+.DS_Store
+._*
+*~
+*.swp
+*.tdy
+*.ERR
+nytprof/
+nytprof.out*
+cover_db/

@@ -223,3 +223,13 @@ For each ih, call `required_operations($changes)` with only the planned writes. 
 The caller retains the original datasets. Submit each planned subset to `verified_batch` as one transaction. The separate `sql_batch_size` applies to automatic database splitting via `verified_batches`. Planned row counts do not change backup accounting.
 
 For a read-only estimate of a fresh import, pipe NUL-separated .torrent paths to Perlbrew's `perl -Ilib DEV/bin/benchmark-injector`. It models one keeper per successfully decoded identity, compares three operation limits and reports median planning time over 21 passes. It never writes torrent records.
+
+## Database table methods
+
+Schema 7 renames `torrent_occurrences.origin` to `source` for acquisition provenance. The independent `torrents.source` field still represents native metainfo. Use the existing HBClient::DB::Core connection for all three methods.
+
+- `$db->select(table => 'torrent_occurrences', fields => [qw(hbid ih)], where => {volume_uuid => $uuid, md5 => \@digests})` returns an array of hashes ordered by primary key. Specify fields explicitly. Omitting where reads all rows. Predicates use equality joined by AND. An undef matches SQL NULL. One field may take an array of defined values, with an empty array matching nothing. Large lists use multiple statements. Use an enclosing transaction for a consistent writer snapshot across statements.
+- `$db->insert(table => 'torrent_files', records => \@rows)` accepts a nonempty array and returns primary key hashes in input order. Omit generated hbid values. A new torrent requires an explicit transaction containing its first occurrence, then its torrent row and any manifest rows. Bind binary fields as raw octets. Provide serialized path components and link targets before submission.
+- `$db->update(table => 'torrent_occurrences', where => {hbid => $id}, set => {last_seen => $now})` returns the updated key hash. Supply the full primary key only. A missing target fails. Omitted columns stay unchanged and an explicit undef assigns NULL where allowed. Manifest updates and changes to primary keys or an occurrence's ih are prohibited.
+
+Only the three registered torrent tables and their named columns are accessible. A standalone write uses one atomic transaction and counts as one logical operation. Enclosing transactions own their own accounting. For verified ingestion use these methods inside the verified writer and reader callbacks. Generated keys remain provisional until commit. A failed write aborts the transaction even if the callback catches the exception.

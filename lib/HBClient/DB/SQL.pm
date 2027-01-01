@@ -1,0 +1,275 @@
+package HBClient::DB::Core;
+use v5.40;
+use common::sense;
+
+use DBI     qw(SQL_BLOB);
+use feature qw(signatures);
+
+# Only application tables explicitly described here are accessible. Names in
+# prepared statements come from this registry, never from free-form SQL.
+my %tables = (
+  torrents => {
+    key    => [qw(ih)],
+    fields => [
+      qw(ih ih_v2 name length piece_length meta_version private source total_length file_count piece_count pieces_fingerprint discovered_on)
+    ],
+    update => 1,
+  },
+  torrent_occurrences => {
+    key         => [qw(hbid)],
+    generated   => 'hbid',
+    immutable   => ['ih'],
+    numeric_key => {hbid => 1},
+    fields      => [
+      qw(hbid ih md5 volume_uuid path size mtime keeper source discovered_on last_seen)
+    ],
+    update => 1,
+  },
+  torrent_files => {
+    key         => [qw(ih file_index)],
+    numeric_key => {file_index => 1},
+    fields      => [
+      qw(ih file_index path filename path_components length attr pieces_root sha1 symlink_path)
+    ],
+    blobs => [qw(path_components pieces_root sha1 symlink_path)],
+  }, );
+for my $definition ( values %tables ) {
+  $definition->{allowed} = {map { $_ => 1 } @{$definition->{fields}}};
+  $definition->{binary}  = {map { $_ => 1 } @{$definition->{blobs} // []}};
+  $definition->{fixed} =
+      {map { $_ => 1 }
+       ( @{$definition->{immutable} // []}, @{$definition->{key}} )};
+}
+
+sub insert ( $self, %args ) {
+  return $self->_sql_write(
+    sub {
+      my ( $table, $definition ) = _sql_table( \%args, qw(records) );
+      my $records = $args{records};
+      unless ( ref $records eq 'ARRAY' && @$records ) {
+        die "Expected a nonempty records array\n";
+      }
+      my $dbh = $self->{dbh};
+      my ( %statements, @identities );
+      for my $record ( @$records ) {
+        unless ( ref $record eq 'HASH' && keys %$record ) {
+          die "Expected a nonempty record hash\n";
+        }
+        my @fields = sort keys %$record;
+        _sql_fields( $definition, \@fields );
+        if ( defined $definition->{generated}
+             && exists $record->{$definition->{generated}} )
+        {
+          die "Cannot assign generated key\n";
+        }
+
+        # Compile once per column set, even for mixed optional fields.
+        my $columns   = join ',', @fields;
+        my $statement = $statements{$columns} //=
+            $dbh->prepare(   "INSERT INTO $table ($columns) VALUES ("
+                           . join( ',', ( '?' ) x @fields )
+                           . ') RETURNING '
+                           . join( ',', @{$definition->{key}} ) );
+        _sql_execute( $statement, $definition, \@fields,
+                      [ @$record{@fields} ] );
+        my $identity = $statement->fetchrow_hashref;
+        unless ( $identity ) { die "Insert returned no identity\n"; }
+        $statement->finish;
+        push @identities, $identity;
+      }
+      return \@identities;
+    } );
+}
+
+sub select ( $self, %args ) {
+  my $query = sub {
+    my $dbh = $self->{dbh};
+    unless ( $dbh ) {
+      die $self->{errors}->failure( 'database_closed', "Database closed\n" );
+    }
+    my ( $table, $definition ) = _sql_table( \%args, qw(fields where) );
+    my $fields = $args{fields};
+    my $where  = exists $args{where} ? $args{where} : {};
+    unless ( ref $fields eq 'ARRAY' && @$fields && ref $where eq 'HASH' ) {
+      die "Expected fields array and optional where hash\n";
+    }
+    _sql_fields( $definition, $fields );
+    _sql_fields( $definition, [ keys %$where ] );
+    my ( @clauses, @parameters, @values );
+    my ( $list_field, @list );
+    for my $field ( sort keys %$where ) {
+      my $value = $where->{$field};
+      if    ( !defined $value ) { push @clauses, "$field IS NULL"; }
+      elsif ( ref $value eq 'ARRAY' ) {
+        if ( defined $list_field ) { die "Only one list filter per query\n"; }
+        $list_field = $field;
+        my %seen;
+        for my $item ( @$value ) {
+          if ( !defined $item || ref $item ) {
+            die "Invalid list filter value\n";
+          }
+          unless ( $seen{$item}++ ) { push @list, $item; }
+        }
+      } else {
+        if ( ref $value ) { die "Invalid filter value\n"; }
+        push @clauses,    "$field = ?";
+        push @parameters, $field;
+        push @values,     $value;
+      }
+    }
+    if ( defined $list_field && !@list ) { return []; }
+
+    # Stay below SQLite's variable ceiling on large inventories. Order chunks
+    # by primary key and merge when the filter spans more than one statement.
+    my @columns = @$fields;
+    my $merge   = @list > 900;
+    if ( $merge ) {
+      my %requested = map { $_ => 1 } @columns;
+      push @columns, grep { !$requested{$_} } @{$definition->{key}};
+    }
+    my $projection = join ',', @columns;
+    my $order      = join ',', @{$definition->{key}};
+    my @rows;
+    do {
+      my @chunk      = splice @list, 0, 900;
+      my @conditions = @clauses;
+      if ( @chunk ) {
+        push @conditions,
+            "$list_field IN (" . join( ',', ( '?' ) x @chunk ) . ')';
+      }
+      my $sql = "SELECT $projection FROM $table";
+      if ( @conditions ) { $sql .= ' WHERE ' . join( ' AND ', @conditions ); }
+      my $statement = $dbh->prepare( "$sql ORDER BY $order" );
+      _sql_execute( $statement, $definition,
+                    [ @parameters, ( $list_field ) x scalar @chunk ],
+                    [ @values, @chunk ] );
+      push @rows, @{$statement->fetchall_arrayref( {} )};
+    } while ( @list );
+    if ( $merge ) {
+
+      # Distinct filter values can resolve to the same SQLite integer.
+      my %seen;
+      my $primary   = $definition->{key};
+      my %requested = map { $_ => 1 } @$fields;
+      @rows = sort {
+        my $comparison = 0;
+        for my $field ( @$primary ) {
+          $comparison =
+                $definition->{numeric_key}{$field}
+              ? $a->{$field} <=> $b->{$field}
+              : $a->{$field} cmp $b->{$field};
+          if ( $comparison ) { last; }
+        }
+        $comparison;
+      } grep { !$seen{join "\0", @$_{@$primary}}++ } @rows;
+      for my $row ( @rows ) {
+        for my $field ( @$primary ) {
+          unless ( $requested{$field} ) { delete $row->{$field}; }
+        }
+      }
+    }
+    return \@rows;
+  };
+  if ( $self->in_transaction ) { return $query->(); }
+  return $self->{errors}->guard( 'select', $query );
+}
+
+sub update ( $self, %args ) {
+  return $self->_sql_write(
+    sub {
+      my ( $table, $definition ) = _sql_table( \%args, qw(where set) );
+      unless ( $definition->{update} ) {
+        die "Updates disabled for this table\n";
+      }
+      my ( $where, $set ) = @args{qw(where set)};
+      unless ( ref $where eq 'HASH' && ref $set eq 'HASH' && keys %$set ) {
+        die "Expected a key and nonempty changes\n";
+      }
+      my @key = @{$definition->{key}};
+      unless ( keys( %$where ) == @key
+               && !grep { !defined $where->{$_} || ref $where->{$_} } @key )
+      {
+        die "Update requires exact primary key\n";
+      }
+      my @fields = sort keys %$set;
+      _sql_fields( $definition, \@fields );
+      if ( grep { $definition->{fixed}{$_} } @fields ) {
+        die "Cannot update identity\n";
+      }
+      my $assignments = join ',',     map {"$_ = ?"} @fields;
+      my $criteria    = join ' AND ', map {"$_ = ?"} @key;
+      my $statement =
+          $self->{dbh}
+          ->prepare( "UPDATE $table SET $assignments WHERE $criteria RETURNING "
+                     . join( ',', @key ) );
+      _sql_execute( $statement, $definition,
+                    [ @fields,        @key ],
+                    [ @$set{@fields}, @$where{@key} ] );
+      my $identity = $statement->fetchrow_hashref;
+      unless ( $identity ) { die "Update target missing\n"; }
+      $statement->finish;
+      return $identity;
+    } );
+}
+
+sub _sql_execute ( $statement, $definition, $fields, $values ) {
+  for my $index ( 0 .. $#$fields ) {
+    my $value = $values->[$index];
+    if ( ref $value ) { die "SQL parameter must be scalar or undef\n"; }
+    if ( $definition->{binary}{$fields->[$index]} ) {
+      if ( defined $value && utf8::is_utf8( $value ) ) {
+        die "BLOB requires raw bytes\n";
+      }
+      $statement->bind_param( $index + 1, $value, SQL_BLOB );
+    } else {
+      $statement->bind_param( $index + 1, $value );
+    }
+  }
+  $statement->execute;
+}
+
+sub _sql_fields ( $definition, $fields ) {
+  my %seen;
+  for my $field ( @$fields ) {
+    unless (    defined $field
+             && !ref $field
+             && $definition->{allowed}{$field}
+             && !$seen{$field}++ )
+    {
+      die "Unknown or duplicate SQL field\n";
+    }
+  }
+}
+
+sub _sql_table ( $args, @allowed ) {
+  my %allowed = map { $_ => 1 } ( 'table', @allowed );
+  if ( grep { !$allowed{$_} } keys %$args ) {
+    die "Unknown SQL option\n";
+  }
+  my $table = $args->{table};
+  unless ( defined $table && !ref $table && exists $tables{$table} ) {
+    die "Unknown SQL table\n";
+  }
+  return ( $table, $tables{$table} );
+}
+
+sub _sql_write ( $self, $work ) {
+
+  # An explicit or verified transaction owns its own accounting. A failed
+  # child insert must abort that transaction even if a caller catches it.
+  if ( $self->in_transaction ) {
+    my $state = $self->{transaction_state};
+    if ( exists $state->{failure} ) { die $state->{failure}; }
+    my $result = eval { $self->_require_writer; $work->() };
+    unless ( defined $result ) {
+      $state->{failure} = $@;
+      die $state->{failure};
+    }
+    return $result;
+  }
+  my $result =
+      $self->transaction( sub { return {ok => 1, value => $work->()}; },
+                          operations => 1 );
+  return $result->{value};
+}
+1;

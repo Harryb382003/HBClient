@@ -14,7 +14,7 @@ $db->initialize( create => 1 );
 my $dbh = $db->{dbh};
 my $ih  = 'a' x 40;
 my $insert =
-    'INSERT INTO torrent_occurrences(ih,origin,discovered_on) VALUES(?,?,1)';
+    'INSERT INTO torrent_occurrences(ih,source,discovered_on) VALUES(?,?,1)';
 $db->transaction(
   sub {
     $dbh->do( $insert, undef, $ih, 'existing' );
@@ -33,23 +33,31 @@ q{INSERT INTO torrent_files(ih,file_index,path,filename,path_components,length) 
 my @attempts;
 my $validate = sub ( $token, $row ) { return undef; };
 my $writer   = sub ( $token, $row ) {
-  $dbh->do( $insert, undef, $ih,
-            $token eq 'first' ? 'mismatch' : $row->{origin} );
-  return {hbid => $dbh->sqlite_last_insert_rowid};
+  return
+      $db->insert(
+                   table   => 'torrent_occurrences',
+                   records => [
+                     {
+                      ih     => $ih,
+                      source => $token eq 'first' ? 'mismatch' : $row->{source},
+                      discovered_on => 1}
+                   ]
+  )->[0];
 };
 my $reader = sub ( $identities ) {
   my %rows;
   push @attempts, $identities;
   for my $token ( keys %$identities ) {
-    $rows{$token} =
-        $dbh->selectrow_hashref(
-                          'SELECT origin FROM torrent_occurrences WHERE hbid=?',
-                          undef, $identities->{$token}{hbid} );
+    $rows{$token} = $db->select(
+                                 table  => 'torrent_occurrences',
+                                 fields => ['source'],
+                                 where  => $identities->{$token}
+    )->[0];
   }
   return \%rows;
 };
 my $result = $db->verified_batch(
-                    {first => {origin => 'skip'}, second => {origin => 'keep'}},
+                    {first => {source => 'skip'}, second => {source => 'keep'}},
                     validate => $validate,
                     write    => $writer,
                     read     => $reader );
@@ -58,17 +66,19 @@ isnt $attempts[0]{second}{hbid}, $attempts[1]{second}{hbid},
     'retry generated a different hbid';
 is_deeply $result->{identities}, $attempts[1], 'only committed ids returned';
 is_deeply $dbh->selectcol_arrayref(
-                       'SELECT origin FROM torrent_occurrences ORDER BY hbid' ),
+                       'SELECT source FROM torrent_occurrences ORDER BY hbid' ),
     [qw(existing keep)], 'other occurrence untouched';
 
 my $hbid = $result->{identities}{second}{hbid};
 $result = $db->verified_batch(
-  {$hbid => {origin => 'updated'}},
+  {$hbid => {source => 'updated'}},
   validate => $validate,
   write    => sub ( $id, $row ) {
-    $dbh->do( 'UPDATE torrent_occurrences SET origin=? WHERE hbid=?',
-              undef, $row->{origin}, $id );
-    return {hbid => $id};
+    return
+        $db->update(
+                     table => 'torrent_occurrences',
+                     where => {hbid => $id},
+                     set   => $row );
   },
   read => $reader );
 is_deeply $result->{committed}, ["$hbid"], 'numeric token accepted';
@@ -157,7 +167,7 @@ for my $bad ( 1, undef, {}, {hbid => undef} ) {
 my %report;
 eval {
   $db->verified_batches(
-                         {a => {origin => 'safe'}, b => {origin => 'rollback'}},
+                         {a => {source => 'safe'}, b => {source => 'rollback'}},
                          validate => $validate,
                          write    => $writer,
                          read     => sub { die "read failure\n" },
