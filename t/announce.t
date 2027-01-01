@@ -138,12 +138,42 @@ my $again =
 is $again->{observations}{'0' x 32}{entries}[0]{status}, 'UNAVAILABLE',
     'legacy unresolved';
 
+# Distinct primary fields formerly collapsed into one redacted signature.
+my $missing = 'b' x 40;
+my $partial = 'c' x 40;
+my %extra = (
+         ( 'a' x 32 ) => {ih => $missing, outer => {}},
+         ( 'b' x 32 ) => {ih => $missing, outer => {announce => ''}},
+         ( 'c' x 32 ) => {ih => $partial, outer => {}},
+         ( 'd' x 32 ) =>
+             {ih => $ih, outer => {announce => 'https://one.example/announce'}},
+         ( 'e' x 32 ) =>
+             {ih => $ih, outer => {announce => 'https://two.example/announce'}},
+);
+my %copies = (
+               $missing => {( 'a' x 32 ) => [ 1, 2 ], ( 'b' x 32 ) => [3]},
+               $partial => {( 'c' x 32 ) => [4], ( 'f' x 32 )      => [5]},
+               $ih      => {( 'd' x 32 ) => [6], ( 'e' x 32 )      => [7]}, );
+HBClient::Injector::Announce->inspect( $db, $errors, \%extra, \%copies );
 for my $file ( qw(DEV/errors.log logs/errors.log) ) {
   open my $fh, '<:raw', "$root/$file" or die $!;
   my @lines = <$fh>;
   unlike join( '', @lines ), qr/SyntheticSecret|https?:\/\//,
       'credentials and URLs concealed';
   my @events = map { decode_json( $_ ) } @lines;
+  my @absent =
+      grep { ( $_->{condition} // '' ) eq 'trackerless_occurrence' } @events;
+  is scalar @absent, 1,
+      'only a fully inspected identity without alternatives triggers';
+  is $absent[0]{context}{ih}, $missing,  'one notice for unresolved identity';
+  is $absent[0]{context}{copy_count}, 3, 'all physical copies across variants';
+  my @distinct = grep {
+           ( $_->{condition} // '' ) eq 'unknown_tracker_endpoint'
+        && ( $_->{context}{md5} // '' ) =~ /\A(?:d{32}|e{32})\z/
+  } @events;
+  is scalar @distinct, 2, 'both primary endpoints survive diagnostic sampling';
+  isnt $distinct[0]{signature}, $distinct[1]{signature},
+      'sampling signatures remain distinct';
   for my $condition (
     qw(unknown_tracker_endpoint unknown_credential_format tracker_credential_conflict quarantined_endpoint trackerless_occurrence credential_unavailable)
       )
@@ -160,6 +190,77 @@ for my $file ( qw(DEV/errors.log logs/errors.log) ) {
   is scalar @notices, 1, 'same endpoint aggregated across three copies';
   is $notices[0]{context}{identity_count}, 1, 'count distinct identities';
 }
+
+# A repeated primary URL and tier entry represent one defect.
+my @cases = (
+              [ 'udp://a.example/announce',       'missing_tracker_port' ],
+              [ 'UDP://B.EXAMPLE:6969/ANNOUNCE',  'malformed_announce_path' ],
+              [ 'http://c.example:6969/announxe', 'malformed_announce_path' ],
+              [
+                'udp://d.example:2710/announce:/xy', 'malformed_announce_path'
+              ],
+              [
+                "udp://e.example:80/anno\xE2\x80\x8Bunce",
+                'announce_path_contamination'
+              ],
+              [
+                "udp://f.example:80/\x{200B}announce",
+                'announce_path_contamination'
+              ],
+              [
+                "https://g.example/$first/announce?key=$other",
+                'unknown_credential_format'
+              ],
+              [
+                'https://h.example/shortsecret/announce',
+                'unknown_credential_format'
+              ],
+              [ 'udp://i.example:0/announce', 'malformed_announce_path' ],
+              [
+                'udp://tracker.empornium.is/announce', 'quarantined_endpoint'
+              ], );
+my $test_root   = tempdir( CLEANUP => 1 );
+my $diagnostics = HBClient::Errors->new( root => $test_root );
+my ( %examples, %members );
+for my $index ( 0 .. $#cases ) {
+  my $md5 = sprintf '%032x', $index;
+  my $raw = $cases[$index][0];
+  $examples{$md5} = {
+           ih    => $ih,
+           outer => {
+             announce        => $raw,
+             'announce-list' => [ [ $raw, 'udp://usable.example:80/announce' ] ]
+           }};
+  $members{$ih}{$md5} = [ 'a', 'b' ];
+}
+my $checked =
+    HBClient::Injector::Announce->inspect( $db, $diagnostics, \%examples,
+                                           \%members );
+for my $index ( 0 .. $#cases ) {
+  my $md5  = sprintf '%032x', $index;
+  my $item = $checked->{observations}{$md5};
+  is $item->{entries}[0]{condition}, $cases[$index][1], "classification $index";
+  is $item->{status}, 'PENDING', 'alternative remains eligible for inspection';
+  is $examples{$md5}{outer}{announce}, $cases[$index][0],
+      'no repair during inspection';
+}
+open my $log, '<:raw', "$test_root/DEV/errors.log" or die $!;
+my @reports = <$log>;
+unlike join( '', @reports ), qr/SyntheticSecret|shortsecret|:\/\//,
+    'no endpoint secrets';
+my %conditions;
+for ( @reports ) { ++$conditions{decode_json( $_ )->{condition}}; }
+is_deeply \%conditions,
+    {
+     missing_tracker_port        => 1,
+     malformed_announce_path     => 4,
+     announce_path_contamination => 2,
+     unknown_credential_format   => 2,
+     quarantined_endpoint        => 1,
+     unknown_tracker_endpoint    => 1
+    },
+    'one diagnostic per problem, not per tier or physical copy';
+
 my $dir = abs_path( tempdir( CLEANUP => 1 ) );
 my $source = HBClient::Source::Core->new(
   unknown_volume => 'readonly',

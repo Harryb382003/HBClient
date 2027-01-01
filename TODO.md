@@ -116,3 +116,12 @@
 
 - [ ] Preserve the two local same-title cases untouched. Reproduce them synthetically in tests. The public trackerless identity has nine copies in four variants, 34 expected files and no located payload. Keep it quarantined and eligible for offline recovery. Never borrow a tracker on a title match.
 - [ ] The other identity has two torrent copies, three matching files and 1,601 verified pieces. Treat it as a recovery ADD candidate, check participation history and reverify before any action. No live ADD, file changes or tracker requests during testing.
+
+## Network changes
+
+- [ ] Disable client downloads while connected through a mobile hotspot. Check at startup and on network changes. Pause active downloads, block new starts and preserve user-paused state when leaving the hotspot.
+
+## Announce endpoint repair
+
+- [ ] Add specific handlers for missing_tracker_port, malformed_announce_path and announce_path_contamination. Keep original bytes and tier positions intact. Compare confirmed alternatives before proposing a port, spelling, case or suffix change. Never invent a UDP port or silently strip invisible characters such as U+200B.
+- [ ] Show a credential-free preview before applying a repair. Recheck domain ownership and quarantine, preserve the exact info dictionary, and verify the result offline. Defer ambiguous credentials and leave unrelated endpoints usable. Test with synthetic copies of the observed structures.

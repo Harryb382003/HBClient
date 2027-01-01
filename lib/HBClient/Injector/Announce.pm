@@ -12,7 +12,10 @@ my @identity = qw(scheme hostname port path_template);
 my %messages = (
     unknown_tracker_endpoint => 'Confirm endpoint ownership before association',
     unknown_credential_format =>
-        'Unrecognized announce structure or credential placement',
+        'Possible authentication data in an unfamiliar location',
+    missing_tracker_port    => 'UDP endpoint has no explicit port',
+    malformed_announce_path => 'Unexpected announce path or malformed endpoint',
+    announce_path_contamination => 'Invisible character in announce path',
     quarantined_endpoint        => 'Lost domain or disabled endpoint excluded',
     credential_unavailable      => 'Assigned credential has no available value',
     tracker_credential_conflict =>
@@ -83,6 +86,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
     my $inspection = $observations{$md5} = {entries => [], status => 'PENDING'};
     my %reported;
     my $trap = sub ( $condition, $key, $entry ) {
+      $entry->{condition} = $condition;
       my $group = "$condition\0$key";
       if ( $reported{$group}++ ) { return; }
       _record( \%traps, $group, $condition, $entry, $md5, $ih,
@@ -103,34 +107,59 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
       }
       $reason = 'malformed';
 
-     # Reject userinfo, query credentials and fragments before making templates.
-      unless ( defined $url
-        && !ref $url
-        && $url =~
-m{\A(https?|udp|wss)://(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?([/?#][^\s]*)?\z}i
-          )
+      # Only classify the original bytes. Never guess a port, lowercase
+      # the path, or remove a pasted character to make an endpoint usable.
+      unless (    defined $url
+               && !ref $url
+               && $url =~ m{\A(https?|udp|wss)://([^/?#]*)(.*)\z}is )
       {
-        $trap->( 'unknown_credential_format', "$md5/$field", $entry );
+        $trap->( 'malformed_announce_path', $md5, $entry );
         next;
       }
-      my ( $scheme, $host, $port, $path ) = ( lc $1, lc $2, $3, $4 // '' );
+      my ( $scheme, $authority, $path ) = ( lc $1, $2, $3 );
+      if ( $authority =~ /@/ ) {
+        $trap->( 'unknown_credential_format', $md5, $entry );
+        next;
+      }
+      unless (
+           $authority =~ /\A(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?\z/i )
+      {
+        $trap->( 'malformed_announce_path', $md5, $entry );
+        next;
+      }
+      my ( $host, $port ) = ( lc $1, $2 );
       $port //= $ports{$scheme};
       $host =~ s/\.\z//;
-      if (
-              !defined $port
-           || $port < 1
-           || $port > 65535
-           || ( $host =~ /^\[/
-                ? !inet_pton( AF_INET6, substr( $host, 1, -1 ) )
-                : $host !~ /\A[a-z0-9-]+(?:\.[a-z0-9-]+)*\z/ ) )
-      {
-        $trap->( 'unknown_credential_format', "$md5/$field", $entry );
-        next;
-      }
       if ( HBClient::Torrent::Domains->lost( $host ) ) {
         $entry->{status} = 'QUARANTINED';
         $reason = 'blocked';
         $trap->( 'quarantined_endpoint', $host, $entry );
+        next;
+      }
+      if (
+           ( defined $port && ( $port < 1 || $port > 65535 ) )
+           || (
+                $host =~ /^\[/
+                ? !inet_pton( AF_INET6, substr( $host, 1, -1 ) )
+                : $host !~ /\A[a-z0-9-]+(?:\.[a-z0-9-]+)*\z/ ) )
+      {
+        $trap->( 'malformed_announce_path', "$scheme/$host", $entry );
+        next;
+      }
+      unless ( defined $port ) {
+        $trap->( 'missing_tracker_port', "$scheme/$host", $entry );
+        next;
+      }
+      my $destination = "$scheme/$host/$port";
+      if ( $path =~ /[?#]/ ) {
+        $trap->( 'unknown_credential_format', $destination, $entry );
+        next;
+      }
+      if ( $path =~
+/[\x00-\x20\x7f]|\xE2\x80[\x8B-\x8D]|\xEF\xBB\xBF|[\x{200B}-\x{200D}\x{FEFF}]/
+          )
+      {
+        $trap->( 'announce_path_contamination', $destination, $entry );
         next;
       }
       my $token;
@@ -142,8 +171,12 @@ m{\A(https?|udp|wss)://(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?([/?#][^\s]
       } elsif (    $path !~ m{\A/(?:announce(?:\.php)?/?)?\z}
                 && $path !~ m{\A/forums/tracker:[0-9]{2}/announce\.php\z} )
       {
-        $trap->( 'unknown_credential_format', "$scheme/$host/$port/$field",
-                 $entry );
+        my $condition =
+            $path =~
+m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
+            ? 'unknown_credential_format'
+            : 'malformed_announce_path';
+        $trap->( $condition, $destination, $entry );
         next;
       }
       @$entry{@identity} = ( $scheme, $host, 0 + $port, $path );
@@ -192,7 +225,6 @@ m{\A(https?|udp|wss)://(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?([/?#][^\s]
     }
     unless ( $recognized ) {
       $inspection->{reason} = $reason;
-      $trap->( 'trackerless_occurrence', "$ih/$reason", {} );
     }
   }
 
@@ -220,25 +252,48 @@ m{\A(https?|udp|wss)://(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?([/?#][^\s]
     }
   }
 
+  # Quarantine belongs to each copy. Report absence only when every
+  # variant in this scan was inspected and none had a recognized endpoint.
+  # Missing credentials and conflicts have their own diagnostics.
+  for my $ih ( keys %$groups ) {
+    my $variants = $groups->{$ih};
+    my @digests  = sort keys %$variants;
+    unless ( @digests ) { next; }
+    if (
+        grep { !exists $observations{$_} || !defined $observations{$_}{reason} }
+        @digests )
+    {
+      next;
+    }
+    my $count = 0;
+    for my $digest ( @digests ) { $count += @{$variants->{$digest}}; }
+    _record( \%traps, "trackerless/$ih", 'trackerless_occurrence', {},
+             $digests[0], $ih, $count );
+  }
+
   # One notice per group, including the first example and total physical copies.
   for my $event ( values %traps ) {
     my $example = delete $event->{example};
     my $ids     = delete $event->{identities};
     $errors->report(
-                %$event,
-                identity_count => scalar( keys %$ids ),
-                severity       => 'NOTICE',
-                scope          => 'TORRENT',
-                variant        => join( '/',
-                                 $event->{md5},
-                                 $example->{field}    // 'none',
-                                 $example->{tier}     // 0,
-                                 $example->{position} // 0 ),
-                operation => 'announce acquisition',
-                message   => $messages{$event->{condition}},
-                map { $_ => $example->{$_} }
-                    qw(field tier position endpoint_id tracker_id credential_id)
-    );
+      %$event,
+      identity_count => scalar( keys %$ids ),
+      severity       => 'NOTICE',
+      scope          => 'TORRENT',
+
+      # A digest followed by /announce resembles a private URL.
+      # Use structured delimiters so redaction preserves identity.
+      variant => $event->{condition} eq 'trackerless_occurrence'
+      ? $event->{ih}
+      : join( '|',
+              $event->{md5},
+              $example->{field}    // 'none',
+              $example->{tier}     // 0,
+              $example->{position} // 0 ),
+      operation => 'announce acquisition',
+      message   => $messages{$event->{condition}},
+      map { $_ => $example->{$_} }
+          qw(field tier position endpoint_id tracker_id credential_id) );
   }
   return $result;
 }
