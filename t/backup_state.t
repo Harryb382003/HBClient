@@ -1,12 +1,15 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
-use File::Temp qw(tempdir);
+
 use File::Copy qw(copy);
+use File::Temp qw(tempdir);
 use JSON::PP   qw(decode_json);
 use POSIX      ();
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
@@ -107,14 +110,16 @@ my %batch    = map { $keys[$_] => {n => $_ + 1} } 0 .. 6;
 my $mismatch = 2;
 my $fail     = 5;
 my %ops = (
-  write => sub ( $ih, $record ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $ih, $record ) {
     my $n = $record->{n};
     if ( $n == $fail ) { die "stop batch\n"; }
     $dbh->do( 'INSERT OR REPLACE INTO sample VALUES(?,?)',
               undef, $ih, $n == $mismatch ? -1 : $n );
-    return 1;
+    return {ih => $ih};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     my $list = join ',', ( '?' ) x @$keys;
     return
         $dbh->selectall_hashref( "SELECT * FROM sample WHERE ih IN ($list)",

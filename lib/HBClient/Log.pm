@@ -47,6 +47,20 @@ sub context ( %fields ) {
       $safe{$key} = clean( $fields{$key} );
     }
   }
+
+  # Never copy opaque dataset tokens or arbitrary SQL values into logs.
+  my $identity = $fields{record_identity};
+  if ( ref $identity eq 'HASH' ) {
+    for my $field ( qw(ih hbid file_index) ) {
+      my $value = $identity->{$field};
+      unless ( defined $value && !ref $value ) { next; }
+      my $pattern =
+          $field eq 'ih'
+          ? qr/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/
+          : qr/\A[0-9]{1,19}\z/;
+      if ( $value =~ $pattern ) { $safe{$field} = $value; }
+    }
+  }
   return \%safe;
 }
 

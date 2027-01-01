@@ -1,10 +1,14 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
+
 use File::Temp qw(tempdir);
 use JSON::PP;
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
+
 my $root = tempdir( CLEANUP => 1 );
 my $db   = HBClient::DB::Core->new( root => $root );
 $db->initialize( create => 1 );
@@ -20,7 +24,7 @@ my $mode = 'normal';
 my @reads;
 my $writer = sub ( $ih, $record ) {
   if ( $mode eq 'sql' ) { $dbh->do( 'INSERT INTO absent VALUES(1)' ) }
-  if ( $mode eq 'missing' && $ih eq $third ) { return 1 }
+  if ( $mode eq 'missing' && $ih eq $third ) { return {ih => $ih} }
   if ( $mode eq 'all' || ( $mode eq 'second' && @reads ) ) {
     $record->{name} = 'wrong';
   }
@@ -35,9 +39,9 @@ my $writer = sub ( $ih, $record ) {
   for my $size ( @{$record->{files}} ) {
     $dbh->do( 'INSERT INTO files VALUES(?,?,?)', undef, $ih, $index++, $size );
   }
-  return 1;
+  return {ih => $ih};
 };
-my $reader = sub ( $keys ) {
+my $fetch = sub ( $keys ) {
   push @reads, [@$keys];
   if ( $mode eq 'bad_read' ) { return undef }
   my $list = join ',', ( '?' ) x @$keys;
@@ -53,7 +57,13 @@ my $reader = sub ( $keys ) {
   if ( $mode eq 'extra' ) { $actual{'d' x 40} = {} }
   return \%actual;
 };
-my %operations = ( write => $writer, read => $reader );
+my $reader = sub ( $identities ) {
+  return $fetch->( [ map { $identities->{$_}{ih} } sort keys %$identities ] );
+};
+my %operations = (
+                   validate => \&HBClient::Torrent::Identity::validate,
+                   write    => $writer,
+                   read     => $reader );
 my $result = $db->verified_batch(
                                   {
                                    $second =>
@@ -71,7 +81,7 @@ is_deeply $result->{committed}, [ $first, $third ],
     'verified survivors committed';
 like $result->{rejected}{$second}, qr/files\[1\]/, 'first mismatch located';
 is $batch{$second}{files}[1], 42, 'writer cannot mutate baseline';
-my $stored = $reader->( [ $first, $second, $third ] );
+my $stored = $fetch->( [ $first, $second, $third ] );
 is_deeply $stored->{$second}, {name => 'original', files => [87]},
     'whole old dataset preserved';
 is_deeply $stored->{$first}, $batch{$first}, 'zero byte child retained';
@@ -97,7 +107,7 @@ for my $case ( qw(second sql bad_read extra all) ) {
         "$case bounded attempts";
   }
   $mode = 'normal';
-  is_deeply $reader->( [ $first, $second, $third ] ), $stored,
+  is_deeply $fetch->( [ $first, $second, $third ] ), $stored,
       "$case no changes";
 }
 $dbh->do( 'DELETE FROM files WHERE ih=?', undef, $third );
@@ -105,7 +115,7 @@ $dbh->do( 'DELETE FROM items WHERE ih=?', undef, $third );
 $mode   = 'missing';
 $result = $db->verified_batch( \%batch, %operations );
 is $result->{rejected}{$third}, 'missing dataset', 'omission detected';
-is_deeply $reader->( [ $first, $second ] ),
+is_deeply $fetch->( [ $first, $second ] ),
     {$first => $batch{$first}, $second => $batch{$second}}, 'updates committed';
 my $invalid = $db->verified_batch( {uc( $first ) => {}}, %operations );
 is_deeply $invalid->{rejected}, {uc( $first ) => 'Invalid ih'},
@@ -136,7 +146,7 @@ $dbh  = $db->{dbh};
 $mode = 'partial';
 eval { $db->verified_batch( \%batch, %operations ) };
 like $@, qr/External database modification/, 'concurrent change stops retry';
-is $reader->( [$first] )->{$first}{name}, 'newer', 'external commit preserved';
+is $fetch->( [$first] )->{$first}{name}, 'newer', 'external commit preserved';
 $db->close;
 eval { $db->initialize };
 like $@, qr/requires review/, 'retry incident survives restart';
@@ -148,7 +158,8 @@ $other->{PrintError} = 0;
 $mode = 'normal';
 $db->initialize;
 $dbh = $db->{dbh};
-my $locked_reader = sub ( $keys ) {
+my $locked_reader = sub ( $identities ) {
+  my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
   eval {
     $other->do( "UPDATE items SET name='interference' WHERE ih=?",
                 undef, $first );
@@ -157,12 +168,13 @@ my $locked_reader = sub ( $keys ) {
   is $other->selectrow_array( "SELECT name FROM items WHERE ih=?",
                               undef, $first ),
       'newer', 'reader sees only committed state';
-  return $reader->( $keys );
+  return $fetch->( $keys );
 };
 $db->verified_batch(
                      {$first => $batch{$first}},
-                     write => $writer,
-                     read  => $locked_reader );
+                     validate => \&HBClient::Torrent::Identity::validate,
+                     write    => $writer,
+                     read     => $locked_reader );
 is $other->selectrow_array( "SELECT name FROM items WHERE ih=?",
                             undef, $first ),
     'updated', 'new value visible after commit';

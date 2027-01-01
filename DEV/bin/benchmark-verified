@@ -1,11 +1,15 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use HBClient::DB::Core;
+
 use File::Spec;
 use File::Temp;
-use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use List::Util  qw(shuffle sum);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+use feature     qw(signatures);
+
+use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
+
 $| = 1;
 srand 42;
 my $n     = 5000;
@@ -36,13 +40,13 @@ for my $round ( 1 .. 3 ) {
       $first = 0;
     }
     $dbh->do(
-      "create table torrents(hbid integer primary key,ih text unique,meta blob)"
+"create table benchmark_items(hbid integer primary key,ih text unique,meta blob)"
     );
     $dbh->do(
-"create table manifest(hbid integer references torrents, idx integer, filename text,primary key(hbid,idx))"
+"create table manifest(hbid integer references benchmark_items, idx integer, filename text,primary key(hbid,idx))"
     );
     $dbh->do( "create index names on manifest(filename)" );
-    my $insert = $dbh->prepare( "insert into torrents values(?,?,?)" );
+    my $insert = $dbh->prepare( "insert into benchmark_items values(?,?,?)" );
     $insert->bind_param( 3, '', DBI::SQL_BLOB() );
     my $child  = $dbh->prepare( "insert into manifest values(?,?,?)" );
     my $reject = $mode eq 'reject' || $mode eq 'retry';
@@ -65,14 +69,15 @@ for my $round ( 1 .. 3 ) {
         }
         $child->execute( $id, $index, $name );
       }
-      return 1;
+      return {ih => $ih};
     };
-    my $reader = sub ( $keys ) {
+    my $reader = sub ( $identities ) {
+      my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
       my $list = join ',', ( '?' ) x @$keys;
       my $rows =
           $dbh->selectall_arrayref(
-                        "SELECT ih,hbid,meta FROM torrents WHERE ih IN ($list)",
-                        undef, @$keys );
+                 "SELECT ih,hbid,meta FROM benchmark_items WHERE ih IN ($list)",
+                 undef, @$keys );
       my %actual;
       for my $record ( @$rows ) {
         $actual{$record->[0]} =
@@ -81,7 +86,7 @@ for my $round ( 1 .. 3 ) {
       if ( $files ) {
         my $names =
             $dbh->selectall_arrayref(
-"SELECT ih,idx,filename FROM torrents JOIN manifest USING(hbid) WHERE ih IN ($list)",
+"SELECT ih,idx,filename FROM benchmark_items JOIN manifest USING(hbid) WHERE ih IN ($list)",
           undef, @$keys );
         for my $item ( @$names ) {
           $actual{$item->[0]}{files}[ $item->[1] - 1 ] = $item->[2];
@@ -100,7 +105,11 @@ for my $round ( 1 .. 3 ) {
       } $offset + 1 .. $offset + $size;
       my $start = clock_gettime( CLOCK_MONOTONIC );
       if ( $mode eq 'verified' || $mode eq 'retry' ) {
-        $db->verified_batch( \%batch, write => $writer, read => $reader );
+        $db->verified_batch(
+                            \%batch,
+                            validate => \&HBClient::Torrent::Identity::validate,
+                            write    => $writer,
+                            read     => $reader );
       } else {
         $db->transaction(
           sub {
@@ -116,8 +125,8 @@ for my $round ( 1 .. 3 ) {
     }
     my $expected = $reject ? 4750 : $n;
     die
-        unless $dbh->selectrow_array( 'select count(*) from torrents' ) ==
-        $expected
+        unless $dbh->selectrow_array( 'select count(*) from benchmark_items' )
+        == $expected
         && $dbh->selectrow_array( 'select count(*) from manifest' ) ==
         $expected * $files;
     die if $dbh->selectrow_arrayref( "pragma foreign_key_check" );

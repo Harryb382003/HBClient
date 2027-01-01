@@ -1,11 +1,14 @@
 use v5.40;
 use common::sense;
-use feature    qw(signatures);
-use File::Temp qw(tempdir);
+
 use File::Copy qw(copy);
-use Test::More;
-use HBClient::DB::Core;
+use File::Temp qw(tempdir);
 use IPC::Open2;
+use Test::More;
+use feature qw(signatures);
+
+use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my $root = tempdir( CLEANUP => 1 );
 my $db   = HBClient::DB::Core->new( root => $root );
@@ -21,6 +24,7 @@ my $program = q{
  use v5.40;
  use common::sense;
  use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
  $|=1;
  my $owner=HBClient::DB::Core->new(root=>$ARGV[0],space_probe=>sub {
  say "initializing";
@@ -59,8 +63,9 @@ like $@, qr/read-only/, 'transaction refused';
 eval {
   $reader->verified_batch(
                            {},
-                           write => sub { ++$called },
-                           read  => sub { ++$called } );
+                           validate => \&HBClient::Torrent::Identity::validate,
+                           write    => sub { ++$called },
+                           read     => sub { ++$called } );
 };
 like $@, qr/read-only/, 'verified write refused';
 is $called, 0, 'no write callbacks ran';

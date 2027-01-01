@@ -1,9 +1,12 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
+
 use File::Temp qw(tempdir);
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my @cases = (
               [
@@ -38,6 +41,7 @@ my @cases = (
                 {name => 'File A', size => 100},
                 {name => 'File A', size => 100, hbid => 1234}, undef
               ], );
+
 for my $case ( @cases ) {
   my ( $label, $expected, $actual, $error ) = @$case;
   is HBClient::DB::Core::_difference( $expected, $actual, 'record' ),
@@ -69,12 +73,14 @@ $dbh->do( 'CREATE TABLE items (ih TEXT PRIMARY KEY, name TEXT, size INTEGER)' );
 $dbh->do( 'INSERT INTO items VALUES (?, ?, ?)', undef, $ih, 'original', 100 );
 my $result = $db->verified_batch(
   {$ih => {name => 'File A'}},
-  write => sub ( $key, $fields ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $key, $fields ) {
     $dbh->do( 'UPDATE items SET name=? WHERE ih=?',
               undef, $fields->{name}, $key );
-    return 1;
+    return {ih => $key};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     return
         $dbh->selectall_hashref( 'SELECT * FROM items WHERE ih=?',
                                  'ih', undef, @$keys );

@@ -29,7 +29,7 @@ sub verified_batches ( $self, $datasets, %options ) {
 }
 
 # Compare the intended projection, including every ordered manifest entry.
-# Return the first differing field per ih. Never log raw metainfo or secrets.
+# Return the first differing field per dataset. Never log raw metainfo or secrets.
 sub _difference ( $expected, $actual, $path ) {
   my $type = ref $expected;
   if ( $type ne ref $actual ) { return "$path: structure differs"; }
@@ -80,13 +80,15 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
         die $self->{errors}
             ->failure( 'options_invalid', "count_operations must be 0 or 1\n" );
       }
-      my ( $write, $read, $report ) = @$options{qw(write read report)};
+      my ( $validate, $write, $read, $report ) =
+          @$options{qw(validate write read report)};
       unless (    ref $batch eq 'HASH'
+               && ref $validate eq 'CODE'
                && ref $write eq 'CODE'
                && ref $read eq 'CODE' )
       {
         die $self->{errors}->failure( 'options_invalid',
-                                 "Expected ih map and write/read callbacks\n" );
+                   "Expected dataset map and validate/write/read callbacks\n" );
       }
       if ( exists $options->{report}
            && ( ref $report ne 'HASH' || $report == $batch ) )
@@ -99,6 +101,7 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
                      batches     => 0,
                      attempts    => 0,
                      committed   => [],
+                     identities  => {},
                      rejected    => {},
                      failed      => [],
                      unattempted => []};
@@ -114,33 +117,28 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
         my $dbh = $self->{dbh};
 
    # Classify all input first. Invalid rows never use a batch slot or reach SQL.
-        for my $ih ( @remaining ) {
-          my $reason;
-          my $valid_ih = $ih =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/;
-          unless ( $valid_ih ) {
-            $reason = 'Invalid ih';
-          } elsif ( ref $batch->{$ih} ne 'HASH' ) {
-            $reason = 'Expected a dataset hash';
-          } elsif (
-                    defined $batch->{$ih}{ih_v2}
-                    && (    length( $ih ) != 40
-                         || ref $batch->{$ih}{ih_v2}
-                         || $batch->{$ih}{ih_v2} !~ /\A[0-9a-f]{64}\z/ ) )
-          {
-            $reason = 'Invalid hybrid ih_v2';
-          } else {
-            next;
+        for my $token ( @remaining ) {
+          my $input = $batch->{$token};
+          my $reason = $validate->(
+                       "$token",
+                       ref $input eq 'HASH' ? Storable::dclone( $input ) : undef
+          );
+          if ( defined $reason && ( ref $reason || !length $reason ) ) {
+            die "Expected a rejection reason or undef\n";
           }
-          $summary->{rejected}{$ih} = $reason;
+          unless ( defined $reason ) {
+            if ( ref $batch->{$token} eq 'HASH' ) { next; }
+            $reason = 'Expected a dataset hash';
+          }
+          $summary->{rejected}{$token} = $reason;
 
 # Arbitrary malformed keys may contain private data. Keep them in the caller's report only.
           $self->{errors}->report(
                                    condition => 'invalid_batch_record',
                                    operation => 'verified batch',
-                                   scope     => 'TORRENT',
+                                   scope     => 'RECORD',
                                    variant   => $reason,
-                                   message   => $reason,
-                                   ih        => ( $valid_ih ? $ih : undef ) );
+                                   message   => $reason );
         }
         @remaining = grep { !exists $summary->{rejected}{$_} } @remaining;
 
@@ -159,9 +157,10 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
             # The projection is not a SQLite row. Allow at least one page
             # per dataset, plus journal/index space and two fixed pages.
             my $growth = 0;
-            for my $ih ( @pending ) {
+            for my $token ( @pending ) {
               my $bytes =
-                  length( $ih ) + length( Storable::nfreeze( $batch->{$ih} ) );
+                  length( $token ) +
+                  length( Storable::nfreeze( $batch->{$token} ) );
               $growth += ceil( $bytes / $page_size ) * $page_size;
             }
             my $required = 2 * ( $growth + $page_size );
@@ -178,42 +177,46 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
             my $before = _database_bytes( $dbh );
             if ( $attempt == 1 ) { ++$summary->{batches}; }
             ++$summary->{attempts};
-            my %differences;
+
+            # Generated keys belong to this attempt only. Publish after commit.
+            my ( %differences, %identities );
             my $result = $self->_transaction(
               $dbh,
               sub {
-                for my $ih ( @pending ) {
-                  $attempted{$ih} = 1;
+                for my $token ( @pending ) {
+                  $attempted{$token} = 1;
 
                   # A writer must never alter the verification baseline.
-                  my $success =
-                      $write->( $ih, Storable::dclone( $batch->{$ih} ) );
-                  unless (    defined $success
-                           && !ref $success
-                           && $success eq '1' )
+                  my $identity = $write->( "$token",
+                                         Storable::dclone( $batch->{$token} ) );
+                  unless (    ref $identity eq 'HASH'
+                           && keys %$identity
+                           && !grep { !defined $_ } values %$identity )
                   {
-                    die "Batch write failed for $ih\n";
+                    die "Expected a nonempty record identity\n";
                   }
+                  $identities{$token} = Storable::dclone( $identity );
                 }
-                my $rows = $read->( [@pending] );
+                my $rows = $read->( Storable::dclone( \%identities ) );
                 unless ( ref $rows eq 'HASH' ) {
                   die "Verification query failed\n";
                 }
                 my %requested = map { $_ => 1 } @pending;
-                for my $ih ( keys %$rows ) {
-                  unless ( $requested{$ih} ) {
-                    die "Verification returned an unexpected ih\n";
+                for my $token ( keys %$rows ) {
+                  unless ( $requested{$token} ) {
+                    die "Verification returned an unexpected dataset\n";
                   }
                 }
-                for my $ih ( @pending ) {
-                  unless ( exists $rows->{$ih} ) {
-                    $differences{$ih} = 'missing dataset';
+                for my $token ( @pending ) {
+                  unless ( exists $rows->{$token} ) {
+                    $differences{$token} = 'missing dataset';
                     next;
                   }
                   my $difference =
-                      _difference( $batch->{$ih}, $rows->{$ih}, 'dataset' );
+                      _difference( $batch->{$token}, $rows->{$token},
+                                   'dataset' );
                   if ( defined $difference ) {
-                    $differences{$ih} = $difference;
+                    $differences{$token} = $difference;
                   }
                 }
                 if ( keys %differences ) { return {ok => 0}; }
@@ -240,20 +243,22 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
               $budget -= $required;
               ++$since_probe;
               push @{$summary->{committed}}, @pending;
+              @{$summary->{identities}}{@pending} = @identities{@pending};
               last;
             }
 
             # Record evidence after rollback, before a retry could itself fail.
-            for my $ih ( sort keys %differences ) {
-              $summary->{rejected}{$ih} = $differences{$ih};
+            for my $token ( sort keys %differences ) {
+              $summary->{rejected}{$token} = $differences{$token};
               $self->{errors}->report(
                                        condition => 'verification_mismatch',
                                        operation => 'verified batch',
-                                       scope     => 'TORRENT',
-                                       ih        => $ih,
-                                       attempt   => $attempt,
-                                       variant   => $differences{$ih},
-                                       message   => $differences{$ih} );
+                                       scope     => 'RECORD',
+                                       record_identity => $identities{$token},
+                                       attempt         => $attempt,
+                                       variant         => $differences{$token},
+                                       message         => $differences{$token}
+              );
             }
             if ( $attempt == 2 ) {
               die $self->{errors}->failure( 'verification_retry_failed',
@@ -276,10 +281,10 @@ sub _verified_run ( $self, $batch, $limit, $options ) {
 
       # Preserve earlier commits and confirmed rejections across a failed retry.
       # A write attempted on either pass belongs to the failed transaction.
-        for my $ih ( @current, @remaining ) {
-          if   ( exists $summary->{rejected}{$ih} ) { next; }
-          if   ( $attempted{$ih} ) { push @{$summary->{failed}}, $ih; }
-          else                     { push @{$summary->{unattempted}}, $ih; }
+        for my $token ( @current, @remaining ) {
+          if ( exists $summary->{rejected}{$token} ) { next; }
+          if ( $attempted{$token} ) { push @{$summary->{failed}}, $token; }
+          else                      { push @{$summary->{unattempted}}, $token; }
         }
       }
       if     ( defined $report ) { %$report = %$summary; }

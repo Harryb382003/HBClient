@@ -52,3 +52,9 @@
 
 - Defer expensive work until its results are needed. Apply inexpensive filters before deeper processing. Once data has been acquired or calculated, reuse it while it remains trustworthy. Avoid redundant reads, decoding, hashing, traversal and database queries.
 - Choose retention lifetime according to likely reuse and storage cost. Keep transient results in memory when they serve the current pass. Persist useful results across runs when they can be validated cheaply. Document intentional deferrals and what later stage will supply the missing information.
+
+## Interface changes and verification
+
+- Require a concrete compatibility need before preserving a legacy interface. Update callers, tests and development tools with the interface. Never retain a deprecated path solely to satisfy tests or hide a required argument behind a default.
+- Keep acquisition, business validation, culling and workload planning outside DB. Database methods own SQL record identification and retrieval, including generated and composite keys. The verified batch engine compares submitted projections by caller-supplied dataset identifiers. Keep a dataset and its children indivisible through rollback and retry.
+- When asked to commit, push the successful commit with `git push origin main` unless explicitly directed otherwise.

@@ -1,9 +1,12 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
+
 use File::Temp qw(tempdir);
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my $root = tempdir( CLEANUP => 1 );
 my $db   = HBClient::DB::Core->new( root => $root );
@@ -13,13 +16,15 @@ $dbh->do( 'CREATE TABLE sample(ih TEXT PRIMARY KEY, n INTEGER)' );
 my @sizes;
 my $bad = 0;
 my %operations = (
-  write => sub ( $ih, $record ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $ih, $record ) {
     my $n = $record->{n};
     $dbh->do( 'INSERT OR REPLACE INTO sample VALUES(?,?)',
               undef, $ih, $n == $bad ? -1 : $n );
-    return 1;
+    return {ih => $ih};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     push @sizes, scalar @$keys;
     my $list = join ',', ( '?' ) x @$keys;
     return

@@ -1,11 +1,14 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
+
 use File::Temp qw(tempdir);
-use HBClient::DB::Core;
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::Config;
+use HBClient::DB::Core;
 use HBClient::Scheduler::Backup;
+use HBClient::Torrent::Identity ();
 
 my $root = tempdir( CLEANUP => 1 );
 open my $config, '>', "$root/.hbclientrc" or die $!;
@@ -99,12 +102,14 @@ $now = $epoch + 60;
 my $dbh = $db->{dbh};
 $dbh->do( 'CREATE TABLE data(ih TEXT PRIMARY KEY,n INTEGER)' );
 my %callbacks = (
-  write => sub ( $ih, $record ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $ih, $record ) {
     $dbh->do( 'INSERT OR REPLACE INTO data VALUES(?,?)',
               undef, $ih, $record->{n} );
-    return 1;
+    return {ih => $ih};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     my $list = join ',', ( '?' ) x @$keys;
     return
         $dbh->selectall_hashref( "SELECT * FROM data WHERE ih IN ($list)",

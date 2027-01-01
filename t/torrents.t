@@ -1,12 +1,13 @@
 use v5.40;
 use common::sense;
 
-use feature    qw(signatures);
 use File::Copy qw(copy);
 use File::Temp qw(tempdir);
 use Test::More;
+use feature qw(signatures);
 
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my $root   = tempdir( CLEANUP => 1 );
 my $legacy = tempdir( CLEANUP => 1 );
@@ -136,9 +137,10 @@ $dbh->do( $occurrence,                                    undef, $first );
 cmp_ok $dbh->sqlite_last_insert_rowid, '>', $extra,
     'retired occurrence id not recycled';
 my $result = $db->verified_batch(
-                                  {$first => {ih_v2 => 'A' x 64}},
-                                  write => sub { die 'unexpected write' },
-                                  read  => sub { die 'unexpected read' } );
+                            {$first => {ih_v2 => 'A' x 64}},
+                            validate => \&HBClient::Torrent::Identity::validate,
+                            write    => sub { die 'unexpected write' },
+                            read     => sub { die 'unexpected read' } );
 like $result->{rejected}{$first}, qr/Invalid hybrid/,
     'Perl rejects bad alias before SQL';
 is_deeply $db->verify, $profile, 'integrity after rejected records';

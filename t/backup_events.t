@@ -1,10 +1,13 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
+
 use File::Temp qw(tempdir);
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
 use HBClient::Scheduler::Backup;
+use HBClient::Torrent::Identity ();
 
 my $now       = time;
 my $clock     = sub { return $now };
@@ -39,12 +42,14 @@ my $dbh = $db->{dbh};
 $dbh->do( 'CREATE TABLE items(ih TEXT PRIMARY KEY, n INTEGER)' );
 my %records = map { ( $_ x 40 ) => {n => 1} } qw(a b c);
 my %callbacks = (
-  write => sub( $ih, $record ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub( $ih, $record ) {
     $dbh->do( 'INSERT OR REPLACE INTO items VALUES(?,?)',
               undef, $ih, $record->{n} );
-    return 1;
+    return {ih => $ih};
   },
-  read => sub( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     my %rows;
     for my $ih ( @$keys ) {
       $rows{$ih} =

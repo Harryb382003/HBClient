@@ -1,12 +1,15 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
-use File::Temp qw(tempdir);
+
 use File::Copy qw(copy);
+use File::Temp qw(tempdir);
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::Config;
 use HBClient::DB::Core;
-use HBClient::Utils qw(duration_seconds);
+use HBClient::Torrent::Identity ();
+use HBClient::Utils             qw(duration_seconds);
 
 my $root = tempdir( CLEANUP => 1 );
 my $path = "$root/.hbclientrc";
@@ -123,11 +126,13 @@ my %data = map { sprintf( '%040x', $_ ) => {n => $_} } 1 .. 5;
 $db->{dbh}->do( 'CREATE TABLE items(ih TEXT PRIMARY KEY,n INTEGER)' );
 $db->verified_batches(
   \%data,
-  write => sub ( $ih, $row ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $ih, $row ) {
     $db->{dbh}->do( 'INSERT INTO items VALUES(?,?)', undef, $ih, $row->{n} );
-    return 1;
+    return {ih => $ih};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     push @sizes, scalar @$keys;
     my $list = join( ',', ( '?' ) x @$keys );
     return

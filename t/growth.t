@@ -1,10 +1,13 @@
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use Test::More;
-use File::Temp qw(tempdir);
+
 use File::Copy qw(copy);
+use File::Temp qw(tempdir);
+use Test::More;
+use feature qw(signatures);
+
 use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 my $capacity   = 100000000;
 my $reserve    = 2000000;
@@ -136,15 +139,17 @@ my ( $page_size ) = $dbh->selectrow_array( 'PRAGMA page_size' );
 $required = 6 * $page_size;
 my @ih = map { sprintf( '%040x', $_ ) } 1 .. 24;
 my %operations = (
-  write => sub ( $key, $row ) {
+  validate => \&HBClient::Torrent::Identity::validate,
+  write    => sub ( $key, $row ) {
     ++$writes;
     $dbh->do( 'INSERT INTO items VALUES(?,?)', undef, $key, $row->{n} );
     if ( $mode eq 'large' ) {
       $dbh->do( 'INSERT INTO extra VALUES(zeroblob(1048576))' );
     }
-    return 1;
+    return {ih => $key};
   },
-  read => sub ( $keys ) {
+  read => sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     my $list = join ',', ( '?' ) x @$keys;
     return
         $dbh->selectall_hashref( "SELECT * FROM items WHERE ih IN ($list)",

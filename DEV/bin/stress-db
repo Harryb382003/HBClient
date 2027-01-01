@@ -1,15 +1,18 @@
 #!/usr/bin/env perl
 use v5.40;
 use common::sense;
-use feature qw(signatures);
-use FindBin qw($RealBin);
-use lib "$RealBin/../../lib";
-use HBClient::DB::Core;
+
 use File::Temp;
-use List::Util  qw(shuffle);
-use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
-use POSIX       ();
+use FindBin    qw($RealBin);
+use List::Util qw(shuffle);
+use POSIX      ();
 use Test::More;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+use feature     qw(signatures);
+use lib "$RealBin/../../lib";
+
+use HBClient::DB::Core;
+use HBClient::Torrent::Identity ();
 
 # No profile argument by design. Only the freshly created profiles are writable.
 my $count = shift // 100000;
@@ -119,9 +122,10 @@ for my $mode ( qw(plain verified) ) {
     for my $size ( @{$record->{files}} ) {
       $child->execute( $id, $index++, $size );
     }
-    return 1;
+    return {ih => $ih};
   };
-  my $read = sub ( $keys ) {
+  my $read = sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     my $list = join ',', ( '?' ) x @$keys;
     my $rows = $dbh->selectall_hashref(
                       "SELECT ih,hbid,name,note FROM items WHERE ih IN ($list)",
@@ -154,7 +158,11 @@ for my $mode ( qw(plain verified) ) {
         } );
     } else {
       my $result =
-          $db->verified_batch( \%batch, write => $writer, read => $read );
+          $db->verified_batch(
+                            \%batch,
+                            validate => \&HBClient::Torrent::Identity::validate,
+                            write    => $writer,
+                            read     => $read );
       unless ( $result->{attempts} == 1 && @{$result->{committed}} == 100 ) {
         die "Unexpected clean rejection\n";
       }
@@ -183,16 +191,20 @@ for my $mode ( qw(plain verified) ) {
     } else {
       $update_name->execute( $record->{name}, $ih );
     }
-    return 1;
+    return {ih => $ih};
   };
-  my $read_updates = sub ( $keys ) {
+  my $read_updates = sub ( $identities ) {
+    my $keys = [ map { $identities->{$_}{ih} } sort keys %$identities ];
     ++$attempt;
     my $list = join ',', ( '?' ) x @$keys;
     return
         $dbh->selectall_hashref( "SELECT * FROM items WHERE ih IN ($list)",
                                  'ih', undef, @$keys );
   };
-  my %operations = ( write => $update, read => $read_updates );
+  my %operations = (
+                     validate => \&HBClient::Torrent::Identity::validate,
+                     write    => $update,
+                     read     => $read_updates );
   my ( $retries, $rejections ) = ( 0, 0 );
   for ( my $offset = 0 ; $offset < $count ; $offset += 100 ) {
     my ( %batch, %changes );
