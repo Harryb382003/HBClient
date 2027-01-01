@@ -44,6 +44,8 @@
 ## Payloads, references and participation
 
 - Keep three independent nouns. A torrent (ih) describes expected content. An occurrence (hbid) identifies an instance of that torrent. A payload is actual data on disk and may be discovered before any matching torrent. Distinguish the .torrent keeper from the payload.
+- Preserve one operational .torrent keeper per ih and logical tracker to support cross-seeding. A shared ih establishes content identity only. Each independent tracker relationship must survive consolidation even when the payload is shared. Protect unresolved candidates until ownership and keeper selection are established.
+- Distinguish a logical tracker from its announce endpoints. Preserve the original announce field, tier membership and ordering. Require confirmation before merging presumed aliases. Never merge independent private tracker credentials or announce state. Keep tracker-specific reporting separate when changing the keeper hbid.
 - Model the payload pointer stack as relational references. Multiple occurrences, even across different ih, may share all or part of a payload. Count distinct current referring hbid values on demand. References can be released in any order. Pausing or losing access never releases them.
 - Map expected manifest entries to observed files individually. Protect shared files even across different payload groupings, mapped names and overlapping directories. Equal content alone does not establish shared physical storage. A candidate match is not proof of verification.
 - Removing an occurrence from service releases only its own active references. Preserve participation history separately from current payload evidence. Distinguish a previously removed torrent from one never loaded. Ignoring a prompt leaves disk and client state alone while accounting continues.
@@ -79,3 +81,9 @@
 - The application runtime owns execution mode and interaction policy. Determine mode at startup and track interface availability separately. A daemon may operate with or without an attached frontend.
 - Route questions through a single runtime decision API. Individual modules must never probe for a terminal, detect a GUI, or prompt directly. If interaction is unavailable, defer only the affected work and continue independent tasks.
 - Keep unanswered decisions pending across restarts. Deferral grants no permission and records no refusal. Revalidate identity, availability and permissions before acting on a delayed answer.
+
+## Quarantine
+
+- Quarantine a trackerless occurrence from participation as soon as inspection establishes that it has no usable tracker, regardless of cause. Preserve its metainfo, payload references and locks. Continue offline recovery and reconciliation. Incomplete inspection is unknown and cannot authorize participation. A matching ih alone never authorizes borrowing credentials.
+- Use one confirmed lost-domain registry for tracker requests, redirects, comment links, descriptions and remote artwork. Block the exact hostname and its subdomains at DNS label boundaries before any request or navigation. Preserve the original URL as inactive text. A dead comment link alone does not quarantine a working tracker relationship.
+- A confirmed replacement may support a corrected link. Recheck its destination and never transmit credentials to a replacement without explicit authorization. Blocking unsafe destinations takes priority over repairing links.

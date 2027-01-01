@@ -24,9 +24,12 @@
 
 ## GUI — searchable Metadata tab
 
+- [ ] Make HTTP and HTTPS links in comments and `metadata.cover url` clickable. Open only on explicit user action.
+
 - [ ] Add a Metadata tab alongside the torrent details. Display available publisher title, description, tags, cover reference, media properties and original source. Distinguish publisher title, native name and client display name. Handle missing fields gracefully.
 - [ ] Search across the local collection by title, description, tags, source and media properties. Show which fields matched and open the selected torrent. Include a test where a poorly named torrent is found using only its tags or description.
-- [ ] Render supported BBCode safely and keep plain text searchable. Keep browsing and search local by default. Fetch remote artwork or embedded images only with explicit opt-in. Test offline use and verify that opening the tab makes no unsolicited requests.
+- [ ] Render BBCode safely in the Metadata tab, including linked images, collapsible spoilers and details, bold text and sizing. Keep plain text searchable and preserve the raw description. Require explicit opt-in for remote images. Test offline use and verify that opening the tab makes no unsolicited requests.
+  - Why this matters — One real description contained 83 spoiler sections, 180 linked images and two additional image references. Raw markup obscures the content, and automatic image loading could disclose browsing activity to external hosts.
 
 ## Deferred filesystem and participation work
 
@@ -68,3 +71,34 @@
 - [ ] Implement startup modes `auto`, `interactive`, `headless` and `daemon` under `[runtime]`. Default to auto. Track interface attachment and disconnection independently of mode.
 - [ ] Implement a shared runtime query API and persistent pending-decision queue. Coalesce repeated questions about the same subject. Present outstanding decisions when an interface connects and distinguish Decide Later from an explicit refusal.
 - [ ] Exercise unknown volumes, UUID conflicts, optional managed copies and payloads belonging to previously removed torrents. Test restart, frontend disconnect, duplicate prompts, stale answers and uninterrupted unrelated work.
+
+## Metadata consolidation
+
+- [ ] Pass unresolved competing values to generic diagnostics with the exact field name and enclosing dictionary path, ih and occurrence references. Verify that the field survives logging and is distinguished in the tally. Keep credentials out of diagnostics.
+
+### Domain migration
+
+**Goal** — When constructing a consolidated keeper, apply confirmed hostname replacements to editable metadata, including comment and cover URLs. Preserve the original URLs for recovery and the exact encoded `info` bytes. Keep candidate mappings out of keepers. Require separate authorization before redirecting credential-bearing tracker URLs.
+
+- [ ] Run an offline hostname census across the entire accessible inventory. Compare URLs within each `ih` and metadata field. Rank hostname pairs sharing identical paths by distinct supporting `ih` values.
+- [ ] Compare evidence across comments, covers, descriptions and tracker announcements. Flag cases that may also require path changes. Establish migration direction separately. Contact no hosts and omit credentials from reports.
+
+### Resource migration
+
+- [ ] Identify possible rehosting by comparing URLs at corresponding BBCode positions across representations of the same `ih`. Record the field and link role. Allow path and query changes and many-to-one relationships. A hostname substitution alone cannot recover these resources.
+- [ ] Preserve both originals until equivalence or preference is confirmed. Matching positions provide evidence only. Keep analysis offline, avoid logging private URL components and never apply an image mapping to a tracker announcement.
+
+### Embedded taglists
+
+- [ ] Low priority. For each `ih`, collect the union of all observed `metadata.taglist` entries. Ignore ordering during comparison and remove only exact duplicates. Preserve spelling, punctuation and case. Write the combined tags in alphabetical order to the keeper, independently of user-assigned client tags. Test reordered lists, subsets and lists with unique contributions on both sides.
+
+### Trackerless occurrences
+
+- [ ] Flag each successfully inspected `hbid` with no usable announce endpoint. Distinguish missing, empty and malformed `announce` and `announce-list` fields from incomplete acquisition or a failed parse. Record evidence without credentials.
+- [ ] Compare other representations of the same `ih`, the private flag, bootstrap nodes and acquisition source. Distinguish likely intentional trackerless operation from lost tracker data where evidence permits. Leave the cause unresolved otherwise. Preserve the occurrence for review and reassess when new evidence arrives. Never infer authorization to copy a tracker or passkey from another occurrence.
+
+### Quarantine and shared lost-domain protection
+
+- [ ] Immediately suspend trackerless participation, independent of diagnosis. Preserve the torrent, payload locks and recovery eligibility. Test that matching another copy triggers review without automatically enabling participation or importing credentials.
+- [ ] Prioritize credential protection. Seed the shared lost-domain registry with user-confirmed `empornium.is` and its subdomains. Check parsed hostnames before announces, scrapes, navigation, image fetching and each redirect. Test case differences, trailing dots, deceptive suffixes and unrelated hosts. Never log passkeys.
+- [ ] Use the same registry in the Metadata tab. Show blocked originals as inactive text with a warning. Offer a separately confirmed corrected link on user action. Require independent authorization for credential-bearing replacements. Verify that a lost comment URL leaves a healthy tracker relationship active.
