@@ -5,6 +5,8 @@ use Test::More;
 use File::Temp qw(tempdir);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root = tempdir( CLEANUP => 1 );
 my $db   = HBClient::DB::Core->new( root => $root );
 eval {

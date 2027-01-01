@@ -5,6 +5,8 @@ use Test::More;
 use File::Temp qw(tempdir);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 # Measure the actual number of snapshots at each simulated capacity probe.
 # The first probe after retirement must see the survivors before publication.
 for my $case (

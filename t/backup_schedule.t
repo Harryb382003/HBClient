@@ -10,6 +10,8 @@ use HBClient::DB::Core;
 use HBClient::Scheduler::Backup;
 use HBClient::Torrent::Identity ();
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root = tempdir( CLEANUP => 1 );
 open my $config, '>', "$root/.hbclientrc" or die $!;
 print {$config} "[backup]\nbackup_interval=1h\nbackup_operations=3\n";
@@ -17,6 +19,7 @@ close $config;
 my $available = 100000000;
 my $db = HBClient::DB::Core->new(
                         root        => $root,
+                        config_path => "$root/.hbclientrc",
                         space_probe => sub { return ( 100000000, $available ); }
 );
 my $now       = 0;

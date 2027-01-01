@@ -5,7 +5,7 @@ hbclientrc
 .env
 .env.*
 !.env.example
-!share/hbclientrc.example
+!/.hbclientrc
 
 # SQLite profiles, journals, checksums, review markers and snapshots
 *.db

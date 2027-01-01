@@ -7,6 +7,8 @@ use Digest::SHA;
 use JSON::PP qw(decode_json);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 # Measure real SQLite images. Make the restore source substantially larger
 # so using the blank schema size for both operations would fail the tests.
 my $source_root = tempdir( CLEANUP => 1 );

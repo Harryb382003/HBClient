@@ -10,6 +10,8 @@ use HBClient::Backup::Inventory;
 use HBClient::Backup::Snapshot;
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root      = tempdir( CLEANUP => 1 );
 my $inventory = HBClient::Backup::Inventory->new( root => $root );
 is $inventory->count, 0, 'fresh profile has no snapshots';

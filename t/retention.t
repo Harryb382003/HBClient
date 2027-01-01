@@ -6,6 +6,8 @@ use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 # Use real SQLite snapshots with deterministic free space, never fill a disk.
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;

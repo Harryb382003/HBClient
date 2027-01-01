@@ -6,6 +6,8 @@ use File::Temp qw(tempdir);
 use HBClient::Storage;
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root      = tempdir( CLEANUP => 1 );
 my $directory = "$root/space with blanks";
 mkdir $directory or die $!;

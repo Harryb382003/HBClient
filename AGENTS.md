@@ -17,6 +17,8 @@
 
 ## Deployment and ownership
 
+- Keep the tracked root `.hbclientrc` a template only. Use runtime overrides over the selected file over defaults. Explicit `config_path` replaces `~/.hbclientrc`. Never select a configuration by database root. Isolate tests with temporary homes and explicit fixture paths.
+
 - Keep the same core usable from a desktop application, a background process independent of the GUI, or an unattended service. GUI, CLI and API callers handle interaction. Keep prompts and platform-specific session management outside the core.
 - Support configurable storage paths. Do not assume a graphical login, a particular home directory or a dedicated service account.
 - Distinguish the account running HBClient, the database owner and the payload owner. They may differ. Check effective access for each operation, including permissions granted through groups or ACLs. Restrict database and backup access independently of payload access.
@@ -59,3 +61,12 @@
 - Keep acquisition, business validation, culling and workload planning outside DB. Database methods own SQL record identification and retrieval, including generated and composite keys. The verified batch engine compares submitted projections by caller-supplied dataset identifiers. Keep a dataset and its children indivisible through rollback and retry.
 - Keep verification callbacks in their injector while they have one caller. When adding or revising an injector, and during periodic code reviews, compare its write and read-back callbacks with those of other injectors. Extract substantial repeated SQL interactions into a shared DB component once multiple callers need the same behavior. Keep injector-specific decisions with the caller.
 - When asked to commit, push the successful commit with `git push origin main` unless explicitly directed otherwise.
+
+## Acquisition and injection
+
+- Call `discover()` on an `HBClient::Source::Core` instance for local scans. Core assembles exclusions, retains their provenance and passes an explicit path list to `Source::Local`. Local never reads configuration or calls other sources. Use the returned exclusions for reporting.
+- HBClient::Source modules discover and acquire data. Local prunes configured exclusions before directory traversal or file inspection. Explicit inputs follow the same rules. Treat inaccessible paths as unknown. Future client adapters can serve multiple configured installations. Migration must be explicit.
+- Keep user-quarantined paths in `[exclude]` independent of client ownership. Keep client names in `[installed clients]`. Each future client-specific Source module (e.g. `HBClient::Source::qBittorrent`) resolves its own managed directories from client settings. Keep client-specific knowledge out of Local.
+- Combine both sets for ordinary discovery and housekeeping while preserving why each path is excluded. Explicit migration may access only the selected client's managed paths and must still respect user quarantine. Until adapters exist, list managed paths explicitly under `[exclude]`. Both sections take one entry per line.
+- HBClient::Injector modules compare observations with stored records, coordinate validation and pre-culling, reconcile metadata and prepare verified batches. Keep keeper selection and file disposition separate from duplicate identification.
+- HBClient::DB modules handle SQL, schema, transactions and verification. Source modules do not write inventory records. Injectors use database methods for retrieval and persistence.

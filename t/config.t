@@ -12,7 +12,9 @@ use HBClient::Torrent::Identity ();
 use HBClient::Utils             qw(duration_seconds);
 
 my $root = tempdir( CLEANUP => 1 );
-my $path = "$root/.hbclientrc";
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+my $path = "$ENV{HOME}/.hbclientrc";
+write_config( "$root/.hbclientrc", "[backup]\nbackup_qty=42\n" );
 
 sub write_config ( $file, $text ) {
   open my $out, '>:raw', $file or die $!;
@@ -20,6 +22,7 @@ sub write_config ( $file, $text ) {
   close $out or die $!;
 }
 my %defaults = (
+                 installed_clients        => [],
                  excluded_directories     => [],
                  maximum_batch_datasets   => 100,
                  maximum_batch_operations => 10000,
@@ -40,7 +43,7 @@ for my $name ( sort keys %defaults ) {
   is_deeply $config->get( $name ), $defaults{$name}, "default $name";
 }
 ok !-e $path, 'default lookup does not create a user file';
-copy( 'share/hbclientrc.example', $path ) or die $!;
+copy( '.hbclientrc', $path ) or die $!;
 is_deeply( HBClient::Config->new( root => $root ),
            $config, 'commented template leaves defaults intact' );
 open my $input, '<', $path or die $!;
@@ -49,7 +52,8 @@ close $input;
 my $count = 0;
 
 for my $line ( @example ) {
-  if ( $line =~ s/^# ([a-z_]+) = /$1 = / ) { ++$count; }
+  if ( $line =~ m{^# (?:~/foo/bar/|qbittorrent)$} ) { ++$count; }
+  if ( $line =~ s/^# ([a-z_]+) = /$1 = / )          { ++$count; }
 }
 is $count, scalar keys %defaults, 'all settings have commented examples';
 write_config( $path, join( '', @example ) );
@@ -91,6 +95,8 @@ reserve_percent = 3.5
 INI
 $valid =~ s/\n/\r\n/g;
 write_config( $path, $valid );
+is( HBClient::Config->new()->get( 'sql_batch_size' ),
+    2, 'home profile independent of database root' );
 my $loaded = HBClient::Config->new( root => $root );
 is $loaded->get( 'backup_interval' ),       0,    'disabled interval';
 is $loaded->get( 'backup_operations' ),     0,    'disabled operation count';
@@ -189,16 +195,19 @@ like $@, qr/line 2.*sql_batch_size='1.5'/,
 open my $log, '<', "$root/logs/errors.log" or die $!;
 ok scalar( grep {/configuration_invalid/} <$log> ), 'classified by Errors.pm';
 close $log;
+write_config( $path, "" );
 eval { HBClient::Config->new( retain => 2 ) };
 like $@, qr/Unknown runtime setting/, 'obsolete key rejected';
 write_config(
   $path,
-qq{[injector]\nexcluded_directories = ["/example/Backup #1", "/offline/old ; data"] # local\n}
+qq{[exclude]\n/example/Backup #1\n/offline/old ; data\n~/test dir/\n[installed clients]\nqbittorrent\ndeluge\n}
 );
 my $paths = HBClient::Config->new( root => $root );
+is_deeply $paths->get( 'installed_clients' ), [qw(qbittorrent deluge)],
+    'client identifiers';
 is_deeply $paths->get( 'excluded_directories' ),
-    [ '/example/Backup #1', '/offline/old ; data' ],
-    'literal path characters and offline paths';
+    [ '/example/Backup #1', '/offline/old ; data', "$ENV{HOME}/test dir/" ],
+    'literal characters, offline paths and home expansion';
 is_deeply(
            HBClient::Config->new(
                                   root                 => $root,
@@ -207,12 +216,12 @@ is_deeply(
            ['/custom'],
            'runtime list replaces profile' );
 
-for my $bad (
-              '{}',            'null', '["relative"]', '[null]',
-              '["/a\u0000b"]', '[{}]', 'bad' )
-{
-  write_config( $path, "[injector]\nexcluded_directories = $bad\n" );
+for my $bad ( 'relative', '~/../other', "/a\0b", '~someone/path' ) {
+  write_config( $path, "[exclude]\n$bad\n" );
   eval { HBClient::Config->new( root => $root ) };
-  like $@, qr/line 2.*excluded_directories/, 'invalid exclusions rejected';
+  like $@, qr/line 2.*excluded_directories/, 'invalid path rejected';
 }
+write_config( $path, "[installed clients]\n../module\n" );
+eval { HBClient::Config->new( root => $root ) };
+like $@, qr/line 2.*client name/, 'reject path as client name';
 done_testing;

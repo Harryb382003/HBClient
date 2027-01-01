@@ -9,6 +9,8 @@ use HBClient::DB::Core;
 use HBClient::Scheduler::Backup;
 use HBClient::Torrent::Identity ();
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $now       = time;
 my $clock     = sub { return $now };
 my $available = 100000000;

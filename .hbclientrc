@@ -1,6 +1,6 @@
 # HBClient profile settings
 #
-# Copy this file to .hbclientrc in the directory containing hbclient.db.
+# Copy this template to ~/.hbclientrc only if you have no existing settings.
 # Remove the leading # from a setting to change it. Leave section headings in place.
 # Every commented assignment shows the built-in default. Names are case-sensitive.
 # Settings are read when the database object is constructed.
@@ -13,12 +13,17 @@
 # Positive integer. An explicitly submitted single batch remains atomic.
 # sql_batch_size = 100
 
-[injector]
+[exclude]
+# One absolute or ~/ directory per line. Offline paths are allowed.
+# Put comments on separate lines. Spaces, # and ; are literal in paths.
+# ~/foo/bar/
 
-# Generic excluded directory roots for local discovery. Use a single JSON
-# array of absolute paths, e.g. ["/example/Managed", "/example/Watch Folder"].
-# Keep machine-specific paths in the profile file, including offline volumes.
-# excluded_directories = []
+[installed clients]
+# One client identifier per line. Until adapters exist, also list each
+# managed directory under [exclude] to prevent ordinary discovery.
+# qbittorrent
+
+[injector]
 
 # Stop before either positive integer limit would be exceeded.
 # One dataset includes all intended changes for a single ih.

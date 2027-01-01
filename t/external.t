@@ -7,6 +7,8 @@ use File::Copy qw(copy);
 use POSIX      ();
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root   = tempdir( CLEANUP => 1 );
 my $path   = "$root/hbclient.db";
 my $sum    = "$path.sha256";

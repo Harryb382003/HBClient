@@ -4,11 +4,11 @@ The first component is the SQLite profile database. Use Perlbrew Perl 5.40 with 
 
 ## Profile configuration
 
-Copy [the commented example](share/hbclientrc.example) to `.hbclientrc` inside the profile directory alongside hbclient.db. All assignments in the template are commented out and document their defaults. Uncomment the settings to change. No configuration file is required for ordinary defaults. The application never rewrites the file.
+If you have no existing `~/.hbclientrc`, copy [the repository template](.hbclientrc) there. The database directory and working directory do not select configuration. All assignments in the template are commented out and document their defaults. Uncomment the settings to change. No configuration file is required for ordinary defaults. The application never rewrites the file.
 
-HBClient::DB::Core reads the profile configuration when constructed. Pass `config_path => $path` to read a specific file instead. Explicit constructor settings override the selected file, which overrides built-in defaults. File errors are reported even if an override would mask them. Use `backup_qty` in place of the old constructor option `retain`. The configured SQL batch size, rotation, forecast and reserve settings apply immediately to new objects.
+HBClient::DB::Core reads `~/.hbclientrc` when constructed. An explicit file replaces the home file entirely. Pass `config_path => $path` to read a specific file instead. Explicit constructor settings override the selected file, which overrides built-in defaults. File errors are reported even if an override would mask them. Use `backup_qty` in place of the old constructor option `retain`. The configured SQL batch size, rotation, forecast and reserve settings apply immediately to new objects.
 
-`HBClient::Config->new(root => $profile)` reads the same settings independently. Use `$config->get('backup_interval')` to retrieve seconds. Names are case-sensitive. An assignment must appear in its declared section. Duplicate keys, unknown settings or sections, invalid values and missing explicit files are errors. Comments start with # or a semicolon on their own line or after whitespace. Booleans are 0 or 1. Durations use a positive integer followed by s, m, h, d or w. A bare 0 disables an interval or activity trigger. The retry delay must be positive.
+`HBClient::Config->new()` reads the same settings independently. Use `$config->get('backup_interval')` to retrieve seconds. Names are case-sensitive. An assignment must appear in its declared section. Duplicate keys, unknown settings or sections, invalid values and missing explicit files are errors. Comments start with # or a semicolon on their own line or after whitespace. Booleans are 0 or 1. Durations use a positive integer followed by s, m, h, d or w. A bare 0 disables an interval or activity trigger. The retry delay must be positive.
 
 ### Persistent backup scheduling state
 
@@ -236,6 +236,14 @@ Only the three registered torrent tables and their named columns are accessible.
 
 ## Local acquisition settings
 
-Standalone profiles can list absolute directory paths in the single-line JSON array `excluded_directories` under `[injector]` in .hbclientrc. The default is empty. Configuration accepts offline paths without probing them. The future local injector will apply these exclusions. The inventory benchmarks read their own supplied path lists independently.
+In `~/.hbclientrc`, list one absolute or `~/` directory per line under `[exclude]`. Put comments on separate lines. Discovery prunes these paths before traversal and accepts offline paths. Move any old `[injector]` JSON exclusions into this section. List client identifiers under `[installed clients]`. Client adapters are pending, so keep managed directories explicitly excluded. Inventory benchmarks use their own input lists.
+
+```ini
+[exclude]
+~/foo/bar/
+
+[installed clients]
+qbittorrent
+```
 
 Schema 8 adds nullable `inode` and `ctime` to torrent_occurrences. For new complete observations, use signed Unix microseconds for both file timestamps, mtime and ctime. The latter records the last filesystem status change. The upgrade preserves existing mtime values unchanged. A missing inode or ctime requires a fresh observation before reusing cached data. These fields describe the .torrent file, independently of download progress.

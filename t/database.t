@@ -6,6 +6,8 @@ use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root       = tempdir( CLEANUP => 1 );
 my $migrations = tempdir( CLEANUP => 1 );
 copy( 'share/migrations/0001_database.sql', $migrations ) or die $!;

@@ -1,0 +1,30 @@
+use v5.40;
+use common::sense;
+
+use feature        qw(signatures);
+use File::Basename qw(basename);
+
+use HBClient::Source::Core;
+
+my $result = HBClient::Source::Core->new()->discover( \@ARGV );
+my ( %physical, %errors );
+for my $file ( values %{$result->{files}} ) {
+  $physical{"$file->{device}:$file->{inode}"}++;
+}
+printf "%d directories, %d torrent paths, %d physical files\n",
+    $result->{directories}, scalar keys %{$result->{files}},
+    scalar keys %physical;
+for my $dir ( sort keys %{$result->{exclusions}} ) {
+  my $prefix = $dir;
+  utf8::encode( $prefix ) if utf8::is_utf8( $prefix );
+  $prefix =~ s{/+\z}{};
+  my $leaks = grep { index( $_, "$prefix/" ) == 0 } keys %{$result->{files}};
+  printf "%s pruned %d times, %d descendants returned\n", basename( $dir ),
+      $result->{pruned}{$dir} // 0, $leaks;
+  if ( $leaks ) { die "Exclusion violation\n"; }
+}
+for my $error ( @{$result->{failures}} ) {
+  $errors{"$error->{operation} $error->{message}"}++;
+}
+for my $reason ( sort keys %errors ) { say "$reason $errors{$reason}"; }
+exit( keys %errors ? 2 : 0 );

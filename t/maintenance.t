@@ -5,6 +5,8 @@ use Test::More;
 use File::Temp qw(tempdir);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $capacity = 100000000;
 my $reserve  = 3000000;
 for my $operation ( qw(optimize vacuum) ) {

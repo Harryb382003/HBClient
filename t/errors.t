@@ -7,6 +7,8 @@ use File::Temp qw(tempdir);
 use HBClient::DB::Core;
 use HBClient::Errors;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 sub records ( $path ) {
   open my $input, '<:raw', $path or die $!;
   return map { decode_json( $_ ) } <$input>;

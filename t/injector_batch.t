@@ -8,6 +8,8 @@ use HBClient::Config;
 use HBClient::Errors;
 use HBClient::Injector::Batch;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root    = tempdir( CLEANUP => 1 );
 my $default = HBClient::Injector::Batch->new;
 my @ids     = map { sprintf '%040x', $_ } 1 .. 101;
@@ -46,9 +48,8 @@ print $file
 close $file or die $!;
 my $builder =
     HBClient::Injector::Batch->new(
-                               config => HBClient::Config->new( root => $root ),
-                               errors => HBClient::Errors->new( root => $root )
-    );
+          config => HBClient::Config->new( config_path => "$root/.hbclientrc" ),
+          errors => HBClient::Errors->new( root        => $root ) );
 my %custom;
 @custom{@ids[ 0 .. 5 ]} = ( 1, 1, 3, 3, 6, 2 );
 $result = $builder->plan( \%custom );

@@ -7,6 +7,8 @@ use File::Temp qw(tempdir);
 use HBClient::DB::Core;
 use HBClient::Scheduler::Backup;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root      = tempdir( CLEANUP => 1 );
 my $available = 100000000;
 my $writer    = sub ( $qty ) {
@@ -15,6 +17,7 @@ my $writer    = sub ( $qty ) {
   close $config or die $!;
   my $db = HBClient::DB::Core->new(
                          root        => $root,
+                         config_path => "$root/.hbclientrc",
                          space_probe => sub { return ( 100000000, $available ) }
   );
   if   ( -f "$root/hbclient.db" ) { $db->initialize; }

@@ -9,6 +9,8 @@ use feature qw(signatures);
 use HBClient::DB::Core;
 use HBClient::Torrent::Identity ();
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root   = tempdir( CLEANUP => 1 );
 my $legacy = tempdir( CLEANUP => 1 );
 for my $migration ( glob 'share/migrations/000[1-5]_*.sql' ) {

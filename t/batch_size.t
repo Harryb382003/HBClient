@@ -8,6 +8,8 @@ use feature qw(signatures);
 use HBClient::DB::Core;
 use HBClient::Torrent::Identity ();
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root = tempdir( CLEANUP => 1 );
 my $db   = HBClient::DB::Core->new( root => $root );
 $db->initialize( create => 1 );

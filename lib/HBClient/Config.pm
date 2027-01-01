@@ -6,33 +6,34 @@ use Errno   qw(ENOENT);
 use Fcntl   qw(O_RDONLY O_NONBLOCK);
 use feature qw(signatures);
 use File::Spec;
-use JSON::PP qw(decode_json);
 
 use HBClient::Utils qw(duration_seconds);
 
 # Names are unique across sections so runtime overrides stay flat.
 # Each definition supplies the section, default and accepted value type.
 my %settings = (
-      excluded_directories     => [ 'injector', '[]',  'directory list' ],
-      maximum_batch_datasets   => [ 'injector', 100,   'positive integer' ],
-      maximum_batch_operations => [ 'injector', 10000, 'positive integer' ],
-      sql_batch_size           => [ 'database', 100,   'positive integer' ],
-      backup_qty               => [ 'backup',   3,     'positive integer' ],
-      backup_interval          => [ 'backup',   '24h', 'duration' ],
-      backup_operations        => [ 'backup',   10000, 'nonnegative integer' ],
-      backup_on_startup        => [ 'backup',   1,     'boolean' ],
-      backup_after_import      => [ 'backup',   1,     'boolean' ],
-      backup_after_recovery    => [ 'backup',   1,     'boolean' ],
-      backup_retry_interval    => [ 'backup',   '15m', 'positive duration' ],
-      early_rotation           => [ 'backup',   1,     'boolean' ],
-      minimum_retained         => [ 'backup',   2,     'integer >= 2' ],
-      space_multiplier         => [ 'backup',   1.5,   'number >= 1' ],
-      reserve_percent          => [ 'storage',  2,     'percentage below 100' ],
-);
+   excluded_directories     => [ 'exclude',           [],  'directory list' ],
+   installed_clients        => [ 'installed clients', [],  'client list' ],
+   maximum_batch_datasets   => [ 'injector',          100, 'positive integer' ],
+   maximum_batch_operations => [ 'injector', 10000, 'positive integer' ],
+   sql_batch_size           => [ 'database', 100,   'positive integer' ],
+   backup_qty               => [ 'backup',   3,     'positive integer' ],
+   backup_interval          => [ 'backup',   '24h', 'duration' ],
+   backup_operations        => [ 'backup',   10000, 'nonnegative integer' ],
+   backup_on_startup        => [ 'backup',   1,     'boolean' ],
+   backup_after_import      => [ 'backup',   1,     'boolean' ],
+   backup_after_recovery    => [ 'backup',   1,     'boolean' ],
+   backup_retry_interval    => [ 'backup',   '15m', 'positive duration' ],
+   early_rotation           => [ 'backup',   1,     'boolean' ],
+   minimum_retained         => [ 'backup',   2,     'integer >= 2' ],
+   space_multiplier         => [ 'backup',   1.5,   'number >= 1' ],
+   reserve_percent          => [ 'storage',  2,     'percentage below 100' ], );
 my %sections = map { $_->[0] => 1 } values %settings;
 
 sub new ( $class, %options ) {
-  my $root     = delete $options{root};
+
+  # Database placement never selects the user configuration.
+  delete $options{root};
   my $explicit = exists $options{config_path};
   my $path     = delete $options{config_path};
   if (
@@ -45,8 +46,9 @@ sub new ( $class, %options ) {
     die "Invalid configuration path\n";
   }
   unless ( $explicit ) {
-    if ( defined $root ) {
-      $path = File::Spec->catfile( $root, '.hbclientrc' );
+    my $home = $ENV{HOME};
+    if ( defined $home && File::Spec->file_name_is_absolute( $home ) ) {
+      $path = File::Spec->catfile( $home, '.hbclientrc' );
     }
   }
   my %values;
@@ -79,19 +81,25 @@ sub new ( $class, %options ) {
       $line =~ s/^\s+|\s+$//g;
       if ( !length $line || $line =~ /^[#;]/ ) { next; }
 
-      # Preserve comment characters inside quoted directory names.
-      if ( $line =~ /\Aexcluded_directories\s*=/ ) {
-        $line =~ s/(\])\s+[#;].*$/$1/;
-      } else {
-        $line =~ s/\s+[#;].*$//;
-      }
-      if ( $line =~ /\A\[([a-zA-Z0-9_]+)\]\z/ ) {
+      # Paths can contain spaces and literal comment characters.
+      if ( $line =~ /\A\[([a-zA-Z0-9_ ]+)\](?:\s+[#;].*)?\z/ ) {
         $section = $1;
         unless ( $sections{$section} ) {
           die "$location Unknown section [$section]\n";
         }
         next;
       }
+      if ( $section eq 'exclude' || $section eq 'installed clients' ) {
+        unless ( utf8::decode( $line ) ) { die "$location Invalid UTF-8\n"; }
+        my $name =
+            $section eq 'exclude'
+            ? 'excluded_directories'
+            : 'installed_clients';
+        my $entries = _value( $name, [$line], $location );
+        push @{$values{$name}}, @$entries;
+        next;
+      }
+      $line =~ s/\s+[#;].*$//;
       unless ( $line =~ /\A([a-zA-Z0-9_]+)\s*=\s*(.*)\z/ ) {
         die "$location Expected [section] or setting = value\n";
       }
@@ -125,21 +133,44 @@ sub get ( $self, $name ) {
 
 sub _value ( $name, $input, $location ) {
   my ( $section, undef, $type ) = $settings{$name}->@*;
-  if ( $type eq 'directory list' ) {
-    my $paths = ref $input ? $input : eval { decode_json( $input // '' ) };
-    unless ( ref $paths eq 'ARRAY' ) {
-      die "$location Expected a JSON array for $name\n";
+  if ( $type eq 'directory list' || $type eq 'client list' ) {
+    unless ( ref $input eq 'ARRAY' ) {
+      die "$location Expected a list for $name\n";
     }
-    for my $path ( @$paths ) {
-      unless (    defined $path
-               && !ref $path
-               && File::Spec->file_name_is_absolute( $path )
-               && index( $path, "\0" ) < 0 )
+    my @entries;
+    for my $entry ( @$input ) {
+      unless (    defined $entry
+               && !ref $entry
+               && length $entry
+               && $entry !~ /[\0\r\n]/ )
       {
-        die "$location Expected absolute directory paths for $name\n";
+        die "$location Invalid entry for $name\n";
       }
+      my $value = $entry;
+      if ( $type eq 'client list' ) {
+        unless ( $value =~ /\A[a-zA-Z][a-zA-Z0-9_-]*\z/ ) {
+          die "$location Invalid client name in [$section]\n";
+        }
+      } else {
+        if ( $value =~ m{\A~/} ) {
+          my $home = $ENV{HOME};
+          unless (    defined $home
+                   && File::Spec->file_name_is_absolute( $home )
+                   && utf8::decode( $home ) )
+          {
+            die "$location Cannot resolve home directory\n";
+          }
+          $value =~ s{\A~}{$home};
+        }
+        unless ( File::Spec->file_name_is_absolute( $value )
+                 && $value !~ m{(?:^|/)\.\.(?:/|$)} )
+        {
+          die "$location Expected absolute or ~/ paths for $name\n";
+        }
+      }
+      push @entries, $value;
     }
-    return [@$paths];
+    return \@entries;
   }
   my $value = defined $input && !ref $input ? "$input" : '';
   my $integer =

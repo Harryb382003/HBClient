@@ -41,6 +41,21 @@
 
 ## Standalone installation and directory exclusions
 
+- [ ] During installation, copy the repository template to `~/.hbclientrc` only if absent. Preserve existing user settings.
+
+- [x] Coordinate local discovery through `Source::Core`. Consolidate configured paths, retain their provenance and supply the effective list to `Source::Local`.
 - [ ] Default to standalone operation. During installation, discover existing BitTorrent clients and profiles, read only their directory settings and let the user review, add or correct internal storage, resume, export and watch directories. Allow later rediscovery and retain offline paths.
-- [ ] Save confirmed locations as generic profile exclusions. Prune excluded subtrees before traversal and check direct, indexed and aliased paths against directory boundaries. Exclude all externally managed locations from ordinary acquisition and housekeeping. Only an explicit migration may examine the selected client's managed data.
+- [x] Parse both list sections in `.hbclientrc`.
+
+  ```ini
+  [exclude]
+  ~/foo/bar/
+
+  [installed clients]
+  qbittorrent
+  ```
+
+- [x] Expand leading `~/` for user-quarantined paths.
+- [ ] Resolve each installed client name through its Source module. Have `HBClient::Source::qBittorrent` read managed directory locations from qBittorrent settings for each profile. Keep those paths separate from user quarantine.
+- [ ] Extend `Source::Core` to supply both sets to ordinary acquisition and housekeeping. Prune before traversal or file inspection, including direct, indexed and aliased inputs. During explicit migration, relax only the selected client's exclusions. Test overlapping exclusions and confirm quarantine still wins.
 - [ ] Test missing clients, multiple profiles, offline volumes, symlink aliases, similarly named siblings and unrelated copies of the same ih outside excluded directories. Never infer client ownership solely from an ih.

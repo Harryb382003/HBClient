@@ -7,6 +7,8 @@ use Test::More;
 
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root   = tempdir( CLEANUP => 1 );
 my $legacy = tempdir( CLEANUP => 1 );
 for my $migration ( glob 'share/migrations/000[1-7]_*.sql' ) {
@@ -70,8 +72,12 @@ for my $invalid ( {inode => -1},
 }
 $db->close;
 is_deeply $db->initialize, $after, 'reopen';
-is_deeply $db->select( table => $table, fields => $fields,
-                    where => {hbid => 1} ), [ {%$record, %$change, hbid => 1} ],
+is_deeply $db->select(
+                       table  => $table,
+                       fields => $fields,
+                       where  => {hbid => 1}
+    ),
+    [ {%$record, %$change, hbid => 1} ],
     'precise values persist after failed writes';
 is_deeply $db->verify, $after, 'integrity check';
 $db->close;

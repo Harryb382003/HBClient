@@ -7,6 +7,8 @@ use File::Copy qw(copy);
 use JSON::PP   qw(decode_json);
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 sub contents ( $path ) {
   open my $input, '<:raw', $path or die $!;
   local $/;

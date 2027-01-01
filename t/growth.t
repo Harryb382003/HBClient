@@ -9,6 +9,8 @@ use feature qw(signatures);
 use HBClient::DB::Core;
 use HBClient::Torrent::Identity ();
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $capacity   = 100000000;
 my $reserve    = 2000000;
 my $migrations = tempdir( CLEANUP => 1 );

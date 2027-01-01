@@ -7,6 +7,8 @@ use Test::More;
 
 use HBClient::DB::Core;
 
+local $ENV{HOME} = tempdir( CLEANUP => 1 );
+
 my $root   = tempdir( CLEANUP => 1 );
 my $legacy = tempdir( CLEANUP => 1 );
 for my $file ( glob 'share/migrations/000[1-6]_*.sql' ) {
