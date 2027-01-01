@@ -22,6 +22,8 @@ sub write_config ( $file, $text ) {
   close $out or die $!;
 }
 my %defaults = (
+                 unknown_volume           => 'ask',
+                 volumes                  => {},
                  installed_clients        => [],
                  excluded_directories     => [],
                  maximum_batch_datasets   => 100,
@@ -52,10 +54,11 @@ close $input;
 my $count = 0;
 
 for my $line ( @example ) {
+  next if $line =~ /^# (?:include|exclude|readonly) = /;
   if ( $line =~ m{^# (?:~/foo/bar/|qbittorrent)$} ) { ++$count; }
   if ( $line =~ s/^# ([a-z_]+) = /$1 = / )          { ++$count; }
 }
-is $count, scalar keys %defaults, 'all settings have commented examples';
+is $count, scalar( keys %defaults ) - 1, 'all settings have commented examples';
 write_config( $path, join( '', @example ) );
 is_deeply( HBClient::Config->new( root => $root ),
            $config, 'all example values match defaults' );

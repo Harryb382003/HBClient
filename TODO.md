@@ -59,3 +59,12 @@
 - [ ] Resolve each installed client name through its Source module. Have `HBClient::Source::qBittorrent` read managed directory locations from qBittorrent settings for each profile. Keep those paths separate from user quarantine.
 - [ ] Extend `Source::Core` to supply both sets to ordinary acquisition and housekeeping. Prune before traversal or file inspection, including direct, indexed and aliased inputs. During explicit migration, relax only the selected client's exclusions. Test overlapping exclusions and confirm quarantine still wins.
 - [ ] Test missing clients, multiple profiles, offline volumes, symlink aliases, similarly named siblings and unrelated copies of the same ih outside excluded directories. Never infer client ownership solely from an ih.
+
+- [ ] Offer include, readonly, exclude and decide later for unknown volumes in the installer and interactive client. Show previously registered offline volumes and connected unmounted volumes. Preserve user comments when saving UUID preferences.
+- [ ] On ADD from borrowed or readonly media, default to a managed .torrent copy, with an optional interactive prompt. Reuse an existing verified keeper when equivalent. Check destination permission and capacity, verify the copy before assigning keeper status and leave the original intact. Report a failed copy without promising future availability. Test removing the source drive after ADD.
+
+## Runtime and user decisions
+
+- [ ] Implement startup modes `auto`, `interactive`, `headless` and `daemon` under `[runtime]`. Default to auto. Track interface attachment and disconnection independently of mode.
+- [ ] Implement a shared runtime query API and persistent pending-decision queue. Coalesce repeated questions about the same subject. Present outstanding decisions when an interface connects and distinguish Decide Later from an explicit refusal.
+- [ ] Exercise unknown volumes, UUID conflicts, optional managed copies and payloads belonging to previously removed torrents. Test restart, frontend disconnect, duplicate prompts, stale answers and uninterrupted unrelated work.

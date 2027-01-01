@@ -12,9 +12,11 @@ use HBClient::Utils qw(duration_seconds);
 # Names are unique across sections so runtime overrides stay flat.
 # Each definition supplies the section, default and accepted value type.
 my %settings = (
-   excluded_directories     => [ 'exclude',           [],  'directory list' ],
-   installed_clients        => [ 'installed clients', [],  'client list' ],
-   maximum_batch_datasets   => [ 'injector',          100, 'positive integer' ],
+   unknown_volume         => [ 'discovery',         'ask', 'policy' ],
+   volumes                => [ 'volumes',           {},    'permissions' ],
+   excluded_directories   => [ 'exclude',           [],    'directory list' ],
+   installed_clients      => [ 'installed clients', [],    'client list' ],
+   maximum_batch_datasets => [ 'injector',          100,   'positive integer' ],
    maximum_batch_operations => [ 'injector', 10000, 'positive integer' ],
    sql_batch_size           => [ 'database', 100,   'positive integer' ],
    backup_qty               => [ 'backup',   3,     'positive integer' ],
@@ -104,6 +106,17 @@ sub new ( $class, %options ) {
         die "$location Expected [section] or setting = value\n";
       }
       my ( $name, $input ) = ( $1, $2 );
+      if ( $section eq 'volumes' ) {
+        my $entry = _value( 'volumes', {$input => $name}, $location );
+        my ( $uuid ) = keys %$entry;
+        if ( exists $values{volumes}{$uuid}
+             && $values{volumes}{$uuid} ne $name )
+        {
+          die "$location volume_permission_conflict for $uuid\n";
+        }
+        $values{volumes}{$uuid} = $name;
+        next;
+      }
       unless ( exists $settings{$name} ) {
         die "$location Unknown setting $name\n";
       }
@@ -128,11 +141,43 @@ sub new ( $class, %options ) {
 sub get ( $self, $name ) {
   unless ( exists $settings{$name} )       { die "Unknown setting $name\n"; }
   if     ( ref $self->{$name} eq 'ARRAY' ) { return [ @{$self->{$name}} ]; }
+  if     ( ref $self->{$name} eq 'HASH' )  { return {%{$self->{$name}}}; }
   return $self->{$name};
 }
 
 sub _value ( $name, $input, $location ) {
   my ( $section, undef, $type ) = $settings{$name}->@*;
+  if ( $type eq 'policy' ) {
+    unless (    defined $input
+             && !ref $input
+             && $input =~ /\A(?:ask|include|exclude|readonly)\z/ )
+    {
+      die "$location Invalid unknown_volume\n";
+    }
+    return $input;
+  }
+  if ( $type eq 'permissions' ) {
+    unless ( ref $input eq 'HASH' ) {
+      die "$location Expected UUID permissions\n";
+    }
+    my %permissions;
+    for my $key ( keys %$input ) {
+      my $uuid = uc $key;
+      my $mode = $input->{$key};
+      unless (    $uuid =~ /\A[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\z/
+               && $uuid =~ /[1-9A-F]/
+               && defined $mode
+               && $mode =~ /\A(?:include|exclude|readonly)\z/ )
+      {
+        die "$location Invalid volume permission\n";
+      }
+      if ( exists $permissions{$uuid} && $permissions{$uuid} ne $mode ) {
+        die "$location volume_permission_conflict\n";
+      }
+      $permissions{$uuid} = $mode;
+    }
+    return \%permissions;
+  }
   if ( $type eq 'directory list' || $type eq 'client list' ) {
     unless ( ref $input eq 'ARRAY' ) {
       die "$location Expected a list for $name\n";

@@ -8,6 +8,14 @@ use feature qw(signatures);
 # Only application tables explicitly described here are accessible. Names in
 # prepared statements come from this registry, never from free-form SQL.
 my %tables = (
+  volumes => {
+    key    => ['volume_uuid'],
+    fields => [
+      qw(volume_uuid name mount_point filesystem capacity internal removable ejectable discovered_on last_seen)
+    ],
+    immutable => ['discovered_on'],
+    update    => 1
+  },
   torrents => {
     key    => [qw(ih)],
     fields => [

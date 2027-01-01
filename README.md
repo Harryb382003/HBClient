@@ -247,3 +247,15 @@ qbittorrent
 ```
 
 Schema 8 adds nullable `inode` and `ctime` to torrent_occurrences. For new complete observations, use signed Unix microseconds for both file timestamps, mtime and ctime. The latter records the last filesystem status change. The upgrade preserves existing mtime values unchanged. A missing inode or ctime requires a fresh observation before reusing cached data. These fields describe the .torrent file, independently of download progress.
+
+## Volume discovery on macOS
+
+The volume probe uses diskutil and XML::LibXML. Configure [discovery] and [volumes] in ~/.hbclientrc using the repository template. Each permission names a filesystem UUID. A renamed volume retains its preference. The default ask policy defers traversal until a decision is supplied. There is no interactive installer yet.
+
+Use HBClient::Injector::Volume->discover($db, $source, \@roots) with an open database and a Source::Core instance to retain observations. Discovery records eligible excluded and unmounted disks without traversing them. Last known mount points are historical data only. Unavailable disks do not authorize file operations. Readonly allows discovery and prevents write authorization even on writable filesystems. Future mutation callers must invoke Source::Volume->require_write on existing sources and destination directories before changing them.
+
+Run a one-time inventory with Perlbrew Perl from the checkout.
+
+    perl -Ilib DEV/bin/discover-local --readonly-unknown "$HOME" /Volumes/*
+
+This uses a disposable registry. The flag temporarily permits read-only discovery on undecided volumes. Explicit permissions and directory exclusions still apply. Exit status 2 indicates incomplete discovery or failed path verification.

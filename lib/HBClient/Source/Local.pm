@@ -2,8 +2,10 @@ package HBClient::Source::Local;
 use v5.40;
 use common::sense;
 
+use Errno   ();
 use feature qw(signatures);
 use File::Spec;
+use Time::HiRes ();
 
 sub new ( $class, %options ) {
   my $errors      = delete $options{errors};
@@ -24,9 +26,10 @@ sub new ( $class, %options ) {
   return bless {excluded => [@$directories], errors => $errors}, $class;
 }
 
-sub discover ( $self, $roots ) {
+sub discover ( $self, $roots, $resolver ) {
+  unless ( $resolver ) { die "Volume policy required for discovery\n"; }
   unless ( ref $roots eq 'ARRAY' && @$roots ) { die "Expected search roots\n"; }
-  my ( %excluded, %identity, %pruned, %visited, %files, @failures );
+  my ( %excluded, %identity, %pruned, %visited, %files, %volumes, @failures );
 
   # Compare directory identities too, for alternate spellings on macOS.
   for my $directory ( @{$self->{excluded}} ) {
@@ -72,20 +75,58 @@ ROOT: for my $root ( @$roots ) {
       my $blocked = $identity{"$info[0]:$info[1]"};
       if ( defined $blocked ) { $pruned{$blocked}++; next ROOT; }
     }
-    my $device  = $info[0];
+    my $device = $info[0];
+    my $volume;
+    if ( $resolver ) {
+      $volume = eval { $resolver->resolve( $absolute, $device ) };
+      if ( $volume ) { $volumes{$volume->{mount}} = $volume->{volume_uuid}; }
+      else {
+        unless ( $@ ) { next ROOT; }
+        my $entry = {
+                     operation => 'resolve volume',
+                     path      => $absolute,
+                     message   => "$@"};
+        push @failures, $entry;
+        if ( $self->{errors} ) {
+          $self->{errors}->report(
+                                   condition => 'volume_probe_failed',
+                                   scope     => 'FILE',
+                                   %$entry );
+        }
+        next ROOT;
+      }
+    }
     my @pending = ( [ $path, \@info ] );
     while ( @pending ) {
       my ( $candidate, $attributes ) = @{pop @pending};
-      my ( $dev, $inode, $mode, $size, $mtime, $ctime ) =
-          @$attributes[ 0, 1, 2, 7, 9, 10 ];
+      my ( $dev, $inode, $mode ) = @$attributes[ 0, 1, 2 ];
       if ( ( $mode & 0170000 ) == 0100000 ) {
         if ( $candidate =~ /\.torrent\z/i ) {
+
+ # Recheck only candidates at high resolution. Preserve the inode as an integer.
+          my @precise = Time::HiRes::lstat( $candidate );
+          unless ( @precise ) { $failure->( 'lstat', $candidate ); next; }
+          unless (    $precise[0] == $dev
+                   && $precise[1] == $inode
+                   && ( $precise[2] & 0170000 ) == 0100000 )
+          {
+            local $! = Errno::ESTALE();
+            $failure->( 'changed during discovery', $candidate );
+            next;
+          }
           $files{$candidate} = {
-                                device => $dev,
-                                inode  => $inode,
-                                size   => $size,
-                                mtime  => $mtime,
-                                ctime  => $ctime};
+                        device => $dev,
+                        inode  => $inode,
+                        size   => $precise[7],
+                        mtime => 0 + sprintf( '%.0f', $precise[9] * 1_000_000 ),
+                        ctime => 0 + sprintf( '%.0f', $precise[10] * 1_000_000 )
+          };
+          if ( $volume ) {
+            $files{$candidate}{permission}  = $volume->{permission};
+            $files{$candidate}{volume_uuid} = $volume->{volume_uuid};
+            $files{$candidate}{path} =
+                substr( $candidate, length $volume->{prefix} );
+          }
         }
         next;
       }
@@ -124,6 +165,7 @@ ROOT: for my $root ( @$roots ) {
     }
   }
   return {
+          volumes     => \%volumes,
           files       => \%files,
           pruned      => \%pruned,
           failures    => \@failures,

@@ -24,7 +24,7 @@ my $db      = HBClient::DB::Core->new( root => $root );
 my $profile = $db->initialize;
 is $profile->{database_id}, $original->{database_id},
     'upgrade preserves identity';
-is $profile->{schema_version}, 8, 'torrent schema installed';
+is $profile->{schema_version}, 9, 'torrent schema installed';
 my $dbh = $db->{dbh};
 my ( $first, $hybrid, $alias, $pure, $missing ) =
     ( 'a' x 40, 'b' x 40, 'c' x 64, 'd' x 64, 'e' x 40 );
@@ -76,6 +76,9 @@ eval {
            sub { $dbh->do( $occurrence, undef, $missing ); return {ok => 1} } );
 };
 like $@, qr/foreign key/i, 'orphan fails at commit';
+$dbh->do(
+"INSERT INTO volumes(volume_uuid,name,discovered_on,last_seen) VALUES('V','Test',1,1)"
+);
 $dbh->do(
 "UPDATE torrent_occurrences SET keeper=1,volume_uuid='V',path='dir/a',md5=? WHERE ih=?",
   undef, 'a' x 32, $first );

@@ -70,3 +70,12 @@
 - Combine both sets for ordinary discovery and housekeeping while preserving why each path is excluded. Explicit migration may access only the selected client's managed paths and must still respect user quarantine. Until adapters exist, list managed paths explicitly under `[exclude]`. Both sections take one entry per line.
 - HBClient::Injector modules compare observations with stored records, coordinate validation and pre-culling, reconcile metadata and prepare verified batches. Keep keeper selection and file disposition separate from duplicate identification.
 - HBClient::DB modules handle SQL, schema, transactions and verification. Source modules do not write inventory records. Injectors use database methods for retrieval and persistence.
+
+- Separate volume observations from configured permissions. Preserve excluded volumes and last known mounts. Never auto-mount or infer absence from failed probes. Use the live UUID and effective permission before any file mutation. Readonly sources can be computationally culled and can serve as the only keeper. Prefer a suitable writable keeper when available. Never queue protected copies for removal.
+- Headless discovery automatically defers an undecided volume under `ask` without persisting a refusal. On explicit ADD from removable, external or readonly storage, default to retaining a verified managed .torrent copy. Reuse an equivalent managed keeper where possible. Protect the source and keep payload copying separate. Discovery alone never initiates that copy.
+
+## Runtime and user decisions
+
+- The application runtime owns execution mode and interaction policy. Determine mode at startup and track interface availability separately. A daemon may operate with or without an attached frontend.
+- Route questions through a single runtime decision API. Individual modules must never probe for a terminal, detect a GUI, or prompt directly. If interaction is unavailable, defer only the affected work and continue independent tasks.
+- Keep unanswered decisions pending across restarts. Deferral grants no permission and records no refusal. Revalidate identity, availability and permissions before acting on a delayed answer.

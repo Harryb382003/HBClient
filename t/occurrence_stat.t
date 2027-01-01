@@ -39,12 +39,17 @@ $old->transaction(
 $old->close;
 my $db    = HBClient::DB::Core->new( root => $root );
 my $after = $db->initialize;
-is $after->{schema_version}, 8,                      'upgraded';
+is $after->{schema_version}, 9,                      'upgraded';
 is $after->{database_id},    $before->{database_id}, 'same database';
 my $fields = [ keys %$record, qw(hbid inode ctime) ];
 is_deeply $db->select( table => $table, fields => $fields ),
     [ {%$record, hbid => 1, inode => undef, ctime => undef} ],
     'old values preserved, no invented observations';
+is_deeply( $db->select( table => 'volumes', fields => ['volume_uuid'] ),
+           [ {volume_uuid => 'drive'} ],
+           'migration retains legacy volume' );
+eval { $db->{dbh}->do( 'DELETE FROM volumes' ) };
+like( $@, qr/FOREIGN KEY/i, 'volume removal cannot orphan an occurrence' );
 my $change = {
               inode => 5000000001,
               mtime => 1700000000123456,

@@ -103,7 +103,8 @@ copy( 'share/migrations/0005_backup_retention.sql',  $migrations ) or die $!;
 copy( "share/migrations/0006_torrents.sql",          $migrations ) or die $!;
 copy( 'share/migrations/0007_occurrence_source.sql', $migrations ) or die $!;
 copy( 'share/migrations/0008_occurrence_stat.sql',   $migrations ) or die $!;
-open my $migration, '>', "$migrations/0009_added.sql" or die $!;
+copy( 'share/migrations/0009_volumes.sql',           $migrations ) or die $!;
+open my $migration, '>', "$migrations/0010_added.sql" or die $!;
 print $migration 'CREATE TABLE added(id INTEGER);';
 close $migration;
 my $upgrade =
@@ -111,7 +112,7 @@ my $upgrade =
 eval { $upgrade->initialize( read_only => 1 ) };
 like $@, qr/requires migration/, 'no implicit reader migrations';
 ok !-d "$root/backups", 'no pre-migration backup from reader';
-is $upgrade->initialize->{schema_version}, 9,
+is $upgrade->initialize->{schema_version}, 10,
     'failed reader releases lock for upgrade';
 $upgrade->close;
 my $unsafe = tempdir( CLEANUP => 1 );

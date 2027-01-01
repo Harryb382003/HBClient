@@ -3,14 +3,71 @@ use common::sense;
 
 use feature        qw(signatures);
 use File::Basename qw(basename);
+use File::Temp     qw(tempdir);
 
+use HBClient::Config;
+use HBClient::DB::Core;
+use HBClient::Injector::Volume;
 use HBClient::Source::Core;
 
-my $result = HBClient::Source::Core->new()->discover( \@ARGV );
-my ( %physical, %errors );
+my %options;
+if ( @ARGV && $ARGV[0] eq '--readonly-unknown' ) {
+  shift @ARGV;
+  $options{unknown_volume} = 'readonly';
+}
+my $config = HBClient::Config->new( %options );
+my $root   = tempdir( CLEANUP => 1 );
+my $db     = HBClient::DB::Core->new( root => $root );
+$db->db_create;
+my $result =
+    HBClient::Injector::Volume->discover( $db,
+                     HBClient::Source::Core->new( config => $config ), \@ARGV );
+my $plan = $result->{volume_plan};
+$db->verify;
+my $saved = $db->select( table => 'volumes', fields => [qw(volume_uuid name)] );
+say scalar( @$saved ), " volumes in disposable registry";
+$db->close;
+
+for my $entry ( sort { $a->{name} cmp $b->{name} } values %{$plan->{registry}} )
+{
+  say join ' ', $entry->{name}, $entry->{availability},
+      $entry->{permission} // 'deferred';
+}
+my ( %physical, %errors, %locations, %counts );
+my ( $unresolved, $subsecond, $mismatch ) = ( 0, 0, 0 );
+for my $mount ( sort keys %{$result->{volumes}} ) {
+  $counts{$result->{volumes}{$mount}} = 0;
+}
+
 for my $file ( values %{$result->{files}} ) {
   $physical{"$file->{device}:$file->{inode}"}++;
+  if ( $file->{mtime} % 1_000_000 || $file->{ctime} % 1_000_000 ) {
+    ++$subsecond;
+  }
+  unless ( defined $file->{volume_uuid} ) { ++$unresolved; next; }
+  my $uuid = $file->{volume_uuid};
+  ++$counts{$uuid};
+  $locations{"$uuid/$file->{path}"}++;
+
 }
+for my $mount ( sort keys %{$result->{volumes}} ) {
+  my $uuid = $result->{volumes}{$mount};
+  say "$mount $counts{$uuid}";
+}
+my %mounts = reverse %{$result->{volumes}};
+for my $file ( values %{$result->{files}} ) {
+  next unless defined $file->{volume_uuid};
+  my $mount = $mounts{$file->{volume_uuid}};
+  my @check = lstat "$mount/$file->{path}";
+  unless (    @check
+           && $check[0] == $file->{device}
+           && $check[1] == $file->{inode} )
+  {
+    ++$mismatch;
+  }
+}
+say scalar( keys %locations ),
+" UUID/path pairs, $unresolved unresolved, $mismatch round-trip failures, $subsecond with fractional timestamps";
 printf "%d directories, %d torrent paths, %d physical files\n",
     $result->{directories}, scalar keys %{$result->{files}},
     scalar keys %physical;
@@ -27,4 +84,4 @@ for my $error ( @{$result->{failures}} ) {
   $errors{"$error->{operation} $error->{message}"}++;
 }
 for my $reason ( sort keys %errors ) { say "$reason $errors{$reason}"; }
-exit( keys %errors ? 2 : 0 );
+exit( $mismatch || $unresolved || keys %errors ? 2 : 0 );
