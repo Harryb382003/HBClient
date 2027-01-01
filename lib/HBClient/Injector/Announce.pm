@@ -12,6 +12,7 @@ my @identity = qw(scheme hostname port path_template);
 
 # Only explicitly reviewed announce hosts belong here. Never match a suffix.
 my %recognized = (
+                   'tracker.beload.org'     => 'BeLoad',
                    'tracker.empornium.sx'   => 'Empornium',
                    'tracker.happyfappy.net' => 'HappyFappy',
                    'tracker.happyfappy.org' => 'HappyFappy',
@@ -80,8 +81,13 @@ sub assign ( $class, $db, $inspection ) {
           unless ( defined $owner ) {
             $owner = $ids{$name} =
                 $db->insert(
-                           table   => 'trackers',
-                           records => [ {name => $name, discovered_on => time} ]
+                             table   => 'trackers',
+                             records => [
+                               {
+                                name        => $name,
+                                development => ( $name eq 'HBServer' ? 1 : 0 ),
+                                discovered_on => time}
+                             ]
             )->[0]{tracker_id};
           }
           $set{tracker_id} = $owner;
@@ -141,13 +147,13 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
     $known{join "\0", map { $_ // "" } @$row{@identity}} = $row;
   }
   for my $row (
-                @{
-                  $db->select(
-                           table  => 'trackers',
-                           fields => [qw(tracker_id name default_credential_id)]
-                  )} )
+           @{
+             $db->select(
+               table  => 'trackers',
+               fields => [qw(tracker_id name development default_credential_id)]
+             )} )
   {
-    push @{$owners{$row->{name}}}, $row->{tracker_id};
+    push @{$owners{$row->{development}}{$row->{name}}}, $row->{tracker_id};
     $names{$row->{tracker_id}}    = $row->{name};
     $defaults{$row->{tracker_id}} = $row->{default_credential_id};
   }
@@ -305,8 +311,20 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
       }
       $entry->{status} = 'PENDING';
       my $name = defined $tracker ? $names{$tracker} : $recognized{$host};
+
+ # Other services can share loopback. Only our exact fixture endpoint qualifies.
+      my $development = 0;
+      if (    !defined $tracker
+           && $host eq '127.0.0.1'
+           && $scheme eq 'http'
+           && $port == 34000
+           && $path eq '/announce' )
+      {
+        $name        = 'HBServer';
+        $development = 1;
+      }
       if ( !defined $tracker && defined $name && $scheme =~ /\Ahttps?\z/ ) {
-        my $matches = $owners{$name} // [];
+        my $matches = $owners{$development}{$name} // [];
         if ( @$matches == 1 ) {
           $tracker = $entry->{tracker_id} = $matches->[0];
         }

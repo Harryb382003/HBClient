@@ -42,7 +42,7 @@ $old->transaction(
   } );
 $old->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 12, 'upgrade populated v11';
+is $db->initialize->{schema_version}, 13, 'upgrade populated v11';
 my $dbh = $db->{dbh};
 is_deeply $dbh->selectall_arrayref(
 'SELECT keeper_hbid,endpoint_id,hostname FROM torrent_trackers JOIN torrent_announces ON keeper_hbid=hbid JOIN tracker_endpoints USING(endpoint_id)'

@@ -9,13 +9,14 @@ use feature qw(signatures);
 # prepared statements come from this registry, never from free-form SQL.
 my %tables = (
   trackers => {
-        key         => [qw(tracker_id)],
-        generated   => 'tracker_id',
-        numeric_key => {tracker_id => 1},
-        immutable   => [qw(discovered_on)],
-        fields      =>
-            [qw(tracker_id name default_credential_id discovered_on last_seen)],
-        update => 1,
+    key         => [qw(tracker_id)],
+    generated   => 'tracker_id',
+    numeric_key => {tracker_id => 1},
+    immutable   => [qw(discovered_on development)],
+    fields      => [
+      qw(tracker_id name development default_credential_id discovered_on last_seen)
+    ],
+    update => 1,
   },
   tracker_credentials => {
         key         => [qw(credential_id)],

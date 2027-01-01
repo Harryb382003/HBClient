@@ -34,8 +34,8 @@ $db->insert(
 my $first = 'x' x 32;
 my $other = 'y' x 32;
 my $scan  = {files => {}};
-my $add   = sub ( $host, $token ) {
-  my $url  = "https://$host/$token/announce";
+my $add   = sub ( $host, $token, $address = undef ) {
+  my $url  = $address // "https://$host/$token/announce";
   my $path = "$root/$host.torrent";
   open my $file, '>:raw', $path or die $!;
   print $file 'd8:announce', length( $url ), ":$url",
@@ -94,6 +94,26 @@ ok +HBClient::Credentials->effective_value( $db, $relationship ) eq $other,
 is $dbh->selectrow_array( 'SELECT count(*) FROM tracker_credentials' ), 5,
     'repeat inspection reuses stored credentials';
 is $injector->retain( $injector->compare( $scan ) ), 0, 'unchanged pass';
+
+# Recognition is independent of the payload and of other loopback services.
+$add->( 'beload',    $first, "http://tracker.beload.org:6565/$first/announce" );
+$add->( 'fixture',   undef,  'http://127.0.0.1:34000/announce' );
+$add->( 'otherport', undef,  'http://127.0.0.1:34001/announce' );
+$add->( 'otherpath', undef,  'http://127.0.0.1:34000/announce.php' );
+$add->( 'otherprotocol', undef, 'https://127.0.0.1:34000/announce' );
+$add->( 'withkey',       undef, "http://127.0.0.1:34000/$other/announce" );
+$injector->retain( $injector->compare( $scan ) );
+is_deeply $dbh->selectall_arrayref(
+"SELECT name,development,default_credential_id IS NOT NULL FROM trackers WHERE name IN ('HBServer','BeLoad') ORDER BY name"
+    ), [ [ 'BeLoad', 0, 1 ], [ 'HBServer', 1, 0 ] ],
+    'only BeLoad receives a credential';
+is $dbh->selectrow_array(
+"SELECT count(*) FROM tracker_endpoints WHERE hostname='127.0.0.1' AND tracker_id IS NOT NULL"
+), 1, 'only exact HBServer endpoint recognized';
+is $dbh->selectrow_array(
+"SELECT count(*) FROM torrent_trackers JOIN trackers USING(tracker_id) WHERE name IN ('HBServer','BeLoad') AND status='PENDING' AND keeper_hbid IS NULL"
+), 2, 'independent pending relationships';
+is $injector->retain( $injector->compare( $scan ) ), 0, 'repeat scan unchanged';
 my $logs = '';
 
 for my $file ( "$root/logs/errors.log", "$root/DEV/errors.log" ) {
