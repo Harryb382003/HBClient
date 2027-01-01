@@ -106,3 +106,13 @@
 ## Diagnostic export
 
 - [ ] Build an opt-in diagnostic export with a preview. Include application revision, OS, Perl and dependency versions, schema version, integrity results, aggregate counts, selected safe configuration settings and relevant sanitized error codes. Construct the export from explicitly permitted fields. Exclude raw logs, credentials, tracker URLs, torrent names, user paths, host and volume identifiers, databases, backups and original torrents. Test with planted secrets and identifying strings, including nested diagnostics. Offer synthetic reproductions for database issues.
+
+## Tracker communication and recovery
+
+- [ ] Add WSS tracker communication for WebTorrent peer discovery. Preserve unsupported endpoints during acquisition and continue using eligible HTTP, HTTPS and UDP alternatives. A WSS entry alone should not block the other endpoints.
+- [ ] Investigate DHT recovery for public trackerless torrents, including an empty routing table and missing bootstrap nodes. Keep private and unknown-privacy torrents out of DHT. Require explicit recovery authorization before network participation and preserve quarantine until resolved. Test with a synthetic public torrent lacking both announce fields and nodes.
+
+## Paired recovery fixtures
+
+- [ ] Preserve the two local same-title cases untouched. Reproduce them synthetically in tests. The public trackerless identity has nine copies in four variants, 34 expected files and no located payload. Keep it quarantined and eligible for offline recovery. Never borrow a tracker on a title match.
+- [ ] The other identity has two torrent copies, three matching files and 1,601 verified pieces. Treat it as a recovery ADD candidate, check participation history and reverify before any action. No live ADD, file changes or tracker requests during testing.

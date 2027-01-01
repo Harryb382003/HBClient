@@ -56,6 +56,19 @@ sub context ( %fields ) {
     }
   }
 
+  for my $key (
+    qw(endpoint_id tracker_id credential_id tier position copy_count identity_count)
+      )
+  {
+    my $id = $fields{$key};
+    if ( defined $id && !ref $id && $id =~ /\A[0-9]{1,19}\z/ ) {
+      $safe{$key} = 0 + $id;
+    }
+  }
+  if ( ( $fields{field} // '' ) =~ /\Aannounce(?:-list)?\z/ ) {
+    $safe{field} = $fields{field};
+  }
+
   # Never copy opaque dataset tokens or arbitrary SQL values into logs.
   my $identity = $fields{record_identity};
   if ( ref $identity eq 'HASH' ) {

@@ -6,6 +6,7 @@ use Digest::MD5 qw(md5_hex);
 use feature     qw(signatures);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 
+use HBClient::Injector::Announce;
 use HBClient::Injector::Batch;
 use HBClient::Source::Local;
 use HBClient::Torrent::Bencode;
@@ -30,7 +31,7 @@ sub new ( $class, %options ) {
 
 # Classification only. No keeper choice or authorization to dispose of a
 # file follows from a matching digest, even on a writable volume.
-sub compare ( $self, $scan ) {
+sub compare ( $self, $scan, %options ) {
   my $db = $self->{db};
   my (
        %locations, %digest, %known,    %ambiguous,  %groups,
@@ -46,7 +47,7 @@ sub compare ( $self, $scan ) {
       $locations{uc $old->{volume_uuid}}{$old->{path}} = $old;
     }
     unless ( defined $md5 ) { next; }
-    if ( exists $digest{$md5} && $digest{$md5} ne $ih ) {
+    if     ( exists $digest{$md5} && $digest{$md5} ne $ih ) {
       $ambiguous{$md5} = 1;
     }
     $digest{$md5} = $ih;
@@ -88,7 +89,18 @@ sub compare ( $self, $scan ) {
         die "Multiple identities for one fingerprint\n";
       }
       $ih = $digest{$md5};
-      unless ( defined $ih ) {
+
+      # Explicit backfill for profiles with fingerprints predating inspection.
+      if ( !defined $ih
+           || ( $options{inspect_known} && !exists $decoded{$md5} ) )
+      {
+        unless ( defined $bytes ) {
+          $bytes = HBClient::Source::Local->acquire( $path, $file );
+          ++$counts{hashed};
+          unless ( md5_hex( $bytes ) eq $md5 ) {
+            die "Fingerprint changed during inspection\n";
+          }
+        }
         ++$counts{decoded};
         my $start = clock_gettime( CLOCK_MONOTONIC );
         my $meta =
@@ -99,8 +111,12 @@ sub compare ( $self, $scan ) {
           $condition = 'torrent_decode_failed';
           die "$meta->{problem}\n";
         }
+        my $previous = $ih;
         $ih = $meta->{ih};
-        if ( $known{$ih} || exists $groups{$ih} ) {
+        if ( defined $previous && $previous ne $ih ) {
+          die "Stored identity mismatch\n";
+        }
+        if ( !defined $previous && ( $known{$ih} || exists $groups{$ih} ) ) {
           $variants{$md5}  = 1;
           $variant_ih{$ih} = 1;
           $counts{variant_decode_us} += $elapsed;
@@ -164,15 +180,20 @@ sub compare ( $self, $scan ) {
     }
     push @{$changes{$ih}{occurrences}}, $row;
   }
-  $counts{variant_md5} = scalar keys %variants;
-  $counts{variant_ih}  = scalar keys %variant_ih;
-  $counts{identities}  = scalar keys %groups;
+  my $inspection =
+      HBClient::Injector::Announce->inspect( $db, $self->{errors}, \%decoded,
+                                             \%groups );
+  $counts{announce_inspections} = scalar keys %{$inspection->{observations}};
+  $counts{variant_md5}          = scalar keys %variants;
+  $counts{variant_ih}           = scalar keys %variant_ih;
+  $counts{identities}           = scalar keys %groups;
   return {
-          groups  => \%groups,
-          changes => \%changes,
-          decoded => \%decoded,
-          issues  => \%issues,
-          counts  => \%counts};
+          inspection => $inspection,
+          groups     => \%groups,
+          changes    => \%changes,
+          decoded    => \%decoded,
+          issues     => \%issues,
+          counts     => \%counts};
 }
 
 # Commit each ih and its protected occurrences together. Read back only

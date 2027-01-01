@@ -269,6 +269,18 @@ sub update ( $self, %args ) {
 }
 
 # Keep plaintext outside the generic SQL interface and verification reports.
+sub _acquisition_credentials ( $self ) {
+  return $self->{errors}->guard(
+    'acquisition credential lookup',
+    sub {
+      return $self->{dbh}->selectall_arrayref(
+        q{
+ SELECT tracker_id,credential_id,credential_value FROM tracker_credentials
+ WHERE credential_type='passkey'
+ }, {Slice => {}} );
+    } );
+}
+
 sub _effective_credential ( $self, $relationship_id ) {
   return $self->{errors}->guard(
     'credential lookup',
