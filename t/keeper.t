@@ -130,6 +130,69 @@ $add->( 'E', $bytes . '7:comment1:z' . $info );
 $refresh->();
 is $plan->()->{pass}, 'C', 'competing comments deferred';
 ok !defined $plan->()->{proposed_hbid}, 'no provisional winner for C';
+
+# Simulate a user-confirmed tracker without a built-in hostname rule.
+my $tracker = $db->insert(
+                          table   => 'trackers',
+                          records => [ {name => 'Fixture', discovered_on => 1} ]
+)->[0]{tracker_id};
+my @urls;
+for my $port ( 8001, 8002 ) {
+  $db->insert(
+               table   => 'tracker_endpoints',
+               records => [
+                            {
+                             hostname      => 'custom.example',
+                             scheme        => 'https',
+                             port          => $port,
+                             path_template => '/announce',
+                             tracker_id    => $tracker,
+                             discovered_on => 1}
+               ] );
+  my $address = "https://custom.example:$port/announce";
+  push @urls, length( $address ) . ":" . $address;
+}
+my ( $first, $alternate ) = @urls;
+my $primary = 'd8:announce' . $first;
+my $suffix  = '4:infod4:name1:zee';
+my $repeat  = '13:announce-listll' . $first . 'ee';
+my $tiers   = '13:announce-listll' . $first . 'el' . $alternate . 'ee';
+my $custom  = sub {
+  $refresh->();
+  my $report = HBClient::Keeper::Selection->plan( $db, $scan, $result );
+  my ( $choice ) =
+      grep { $_->{tracker_id} == $tracker } values %{$report->{plans}};
+  return $choice;
+};
+$add->( 'RICH',   $primary . '7:comment1:a' . $suffix );
+$add->( 'REPEAT', $primary . $repeat . $suffix );
+my $single = $custom->();
+is $single->{pass}, 'C2a', 'repeated endpoint adds no coverage';
+is $db->{dbh}
+    ->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
+                       undef, $single->{proposed_hbid} ),
+    'RICH.torrent', 'preserve richer description';
+$add->( 'SECOND', 'd8:announce' . $alternate . $suffix );
+my $split = $custom->();
+is $split->{reason}, 'incomplete_endpoint_coverage',
+    'distinct port requires coverage';
+ok !defined $split->{proposed_hbid}, 'no synthesized keeper';
+$add->( 'PARTIAL', $primary . $tiers . $suffix );
+is $custom->()->{pass}, 'C', 'coverage and metadata must coexist';
+$add->( 'BOTH', $primary . $tiers . '7:comment1:a' . $suffix );
+my $both = $custom->();
+is $both->{pass}, 'C2b', 'independent tracker with full coverage';
+is $db->{dbh}
+    ->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
+                       undef, $both->{proposed_hbid} ),
+    'BOTH.torrent', 'existing tiered copy proposed';
+$add->( 'CONFLICT', $primary . '7:comment1:b' . $suffix );
+is $custom->()->{pass}, 'C',
+    'endpoint coverage cannot override conflicting metadata';
+is $db->{dbh}->selectrow_array(
+           'SELECT count(keeper_hbid) FROM torrent_trackers WHERE tracker_id=?',
+           undef, $tracker ),
+    0, 'C2 never designates keepers';
 open my $changed, '>>', "$root/D.torrent" or die $!;
 print $changed 'x';
 close $changed;

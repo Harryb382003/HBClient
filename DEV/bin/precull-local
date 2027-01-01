@@ -101,7 +101,7 @@ for my $pass ( 1, 2 ) {
       say "Keeper $name ",
           join( ' ',
                 map { "$_=" . ( $by_owner{$name}{$_} // 0 ) }
-                    qw(A B C1 C deferred) );
+                    qw(A B C1 C2a C2b C deferred) );
     }
     for my $key ( sort keys %{$report->{counts}} ) {
       say "Keeper $key $report->{counts}{$key}";

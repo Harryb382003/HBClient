@@ -182,19 +182,45 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
 
       # Compare each representation once. Rank physical copies only after
       # their representation has passed completeness.
-      my $complete = _complete_variants( $result->{decoded}, $ih, \%digests );
+      my %descriptive;
+      my $complete = _complete_variants( $result->{decoded}, $ih, \%digests,
+                                         \%descriptive );
       unless ( defined $complete ) {
         $plan->{pass}   = 'deferred';
         $plan->{reason} = 'missing_metadata';
         next;
+      }
+      if ( keys %$complete ) {
+        $plan->{pass} = 'C1';
+        if ( keys %$complete > 1 ) { ++$counts{C1_ties}; }
+      } elsif ( keys %descriptive ) {
+
+        # C2 compares verified endpoint IDs only within this ih and owner.
+        # Never synthesize a list or choose a preferred domain or protocol.
+        my ( %all, %coverage );
+        for my $md5 ( keys %digests ) {
+          for my $entry (
+                         @{$result->{inspection}{observations}{$md5}{entries}} )
+          {
+            my $id = $entry->{endpoint_id};
+            $all{$id} = 1;
+            $coverage{$md5}{$id} = 1;
+          }
+        }
+        for my $md5 ( keys %descriptive ) {
+          if ( keys %{$coverage{$md5}} == keys %all ) { $complete->{$md5} = 1; }
+        }
+        if ( keys %$complete ) {
+          $plan->{pass} = keys %all == 1 ? 'C2a' : 'C2b';
+        } else {
+          $plan->{reason} = 'incomplete_endpoint_coverage';
+        }
       }
       $plan->{complete_variants} = scalar keys %$complete;
       unless ( keys %$complete ) {
         $plan->{pass} = 'C';
         next;
       }
-      $plan->{pass} = 'C1';
-      if ( keys %$complete > 1 ) { ++$counts{C1_ties}; }
       @eligible = grep { $complete->{$_->{md5}} } @eligible;
     }
     my ( $best ) =
@@ -210,9 +236,9 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
 # Each representation is a subset of the union of distinct path/value
 # pairs. Equal cardinality therefore proves coverage. Never log these keys:
 # the outer dictionary can contain authenticated URLs.
-sub _complete_variants ( $decoded, $ih, $digests ) {
+sub _complete_variants ( $decoded, $ih, $digests, $descriptive = {} ) {
   local $Storable::canonical = 1;
-  my ( %union, %sizes );
+  my ( %union, %sizes, %announce_items, %metadata_sizes );
   for my $md5 ( keys %$digests ) {
     my $record = $decoded->{$md5};
     unless ( $record && $record->{ih} eq $ih && ref $record->{outer} eq 'HASH' )
@@ -251,14 +277,29 @@ sub _complete_variants ( $decoded, $ih, $digests ) {
             $items{nfreeze( [ $location, 'tag', $tag ] )} = 1;
           }
         } else {
-          $items{nfreeze( [ $location, 'value', $value ] )} = 1;
+          my $item = nfreeze( [ $location, 'value', $value ] );
+          $items{$item} = 1;
+          if ( !@$path && ( $key eq 'announce' || $key eq 'announce-list' ) ) {
+            $announce_items{$item} = 1;
+          }
         }
       }
     }
     $sizes{$md5} = scalar keys %items;
+    $metadata_sizes{$md5} =
+        scalar grep { !exists $announce_items{$_} } keys %items;
     for my $item ( keys %items ) { $union{$item} = 1; }
   }
   my $required = scalar keys %union;
+
+  # Reuse the C1 comparison. Only the two outer announce fields are
+  # assessed by endpoint coverage instead of exact value in C2.
+  my $metadata_required = $required - scalar keys %announce_items;
+  for my $md5 ( keys %metadata_sizes ) {
+    if ( $metadata_sizes{$md5} == $metadata_required ) {
+      $descriptive->{$md5} = 1;
+    }
+  }
   return {map { $_ => 1 } grep { $sizes{$_} == $required } keys %sizes};
 }
 1;
