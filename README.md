@@ -233,3 +233,9 @@ Schema 7 renames `torrent_occurrences.origin` to `source` for acquisition proven
 - `$db->update(table => 'torrent_occurrences', where => {hbid => $id}, set => {last_seen => $now})` returns the updated key hash. Supply the full primary key only. A missing target fails. Omitted columns stay unchanged and an explicit undef assigns NULL where allowed. Manifest updates and changes to primary keys or an occurrence's ih are prohibited.
 
 Only the three registered torrent tables and their named columns are accessible. A standalone write uses one atomic transaction and counts as one logical operation. Enclosing transactions own their own accounting. For verified ingestion use these methods inside the verified writer and reader callbacks. Generated keys remain provisional until commit. A failed write aborts the transaction even if the callback catches the exception.
+
+## Local acquisition settings
+
+Standalone profiles can list absolute directory paths in the single-line JSON array `excluded_directories` under `[injector]` in .hbclientrc. The default is empty. Configuration accepts offline paths without probing them. The future local injector will apply these exclusions. The inventory benchmarks read their own supplied path lists independently.
+
+Schema 8 adds nullable `inode` and `ctime` to torrent_occurrences. For new complete observations, use signed Unix microseconds for both file timestamps, mtime and ctime. The latter records the last filesystem status change. The upgrade preserves existing mtime values unchanged. A missing inode or ctime requires a fresh observation before reusing cached data. These fields describe the .torrent file, independently of download progress.

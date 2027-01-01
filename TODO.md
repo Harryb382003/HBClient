@@ -38,3 +38,9 @@
 ## Database injection
 
 - [ ] Before implementing the torrent database writer, review QBTL commit `5a9a88b` and the last pre-rewrite version of `lib/QBTL/DB.pm` at `011ea3e^`. Compare `replace_torrent_payload_files()`, `replace_torrent_info_fields()` and `replace_torrent_trackers()` with their callers in `Process/Metadata.pm`. Identify reusable validation, ordering and replacement behavior. Keep the first injector scoped to HBClient's three foundational tables and defer tracker and supplemental metadata storage.
+
+## Standalone installation and directory exclusions
+
+- [ ] Default to standalone operation. During installation, discover existing BitTorrent clients and profiles, read only their directory settings and let the user review, add or correct internal storage, resume, export and watch directories. Allow later rediscovery and retain offline paths.
+- [ ] Save confirmed locations as generic profile exclusions. Prune excluded subtrees before traversal and check direct, indexed and aliased paths against directory boundaries. Exclude all externally managed locations from ordinary acquisition and housekeeping. Only an explicit migration may examine the selected client's managed data.
+- [ ] Test missing clients, multiple profiles, offline volumes, symlink aliases, similarly named siblings and unrelated copies of the same ih outside excluded directories. Never infer client ownership solely from an ih.

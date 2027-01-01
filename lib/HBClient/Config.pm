@@ -6,12 +6,14 @@ use Errno   qw(ENOENT);
 use Fcntl   qw(O_RDONLY O_NONBLOCK);
 use feature qw(signatures);
 use File::Spec;
+use JSON::PP qw(decode_json);
 
 use HBClient::Utils qw(duration_seconds);
 
 # Names are unique across sections so runtime overrides stay flat.
 # Each definition supplies the section, default and accepted value type.
 my %settings = (
+      excluded_directories     => [ 'injector', '[]',  'directory list' ],
       maximum_batch_datasets   => [ 'injector', 100,   'positive integer' ],
       maximum_batch_operations => [ 'injector', 10000, 'positive integer' ],
       sql_batch_size           => [ 'database', 100,   'positive integer' ],
@@ -76,7 +78,13 @@ sub new ( $class, %options ) {
       my $location = "$path line $line_number.";
       $line =~ s/^\s+|\s+$//g;
       if ( !length $line || $line =~ /^[#;]/ ) { next; }
-      $line =~ s/\s+[#;].*$//;
+
+      # Preserve comment characters inside quoted directory names.
+      if ( $line =~ /\Aexcluded_directories\s*=/ ) {
+        $line =~ s/(\])\s+[#;].*$/$1/;
+      } else {
+        $line =~ s/\s+[#;].*$//;
+      }
       if ( $line =~ /\A\[([a-zA-Z0-9_]+)\]\z/ ) {
         $section = $1;
         unless ( $sections{$section} ) {
@@ -110,12 +118,29 @@ sub new ( $class, %options ) {
 }
 
 sub get ( $self, $name ) {
-  unless ( exists $settings{$name} ) { die "Unknown setting $name\n"; }
+  unless ( exists $settings{$name} )       { die "Unknown setting $name\n"; }
+  if     ( ref $self->{$name} eq 'ARRAY' ) { return [ @{$self->{$name}} ]; }
   return $self->{$name};
 }
 
 sub _value ( $name, $input, $location ) {
   my ( $section, undef, $type ) = $settings{$name}->@*;
+  if ( $type eq 'directory list' ) {
+    my $paths = ref $input ? $input : eval { decode_json( $input // '' ) };
+    unless ( ref $paths eq 'ARRAY' ) {
+      die "$location Expected a JSON array for $name\n";
+    }
+    for my $path ( @$paths ) {
+      unless (    defined $path
+               && !ref $path
+               && File::Spec->file_name_is_absolute( $path )
+               && index( $path, "\0" ) < 0 )
+      {
+        die "$location Expected absolute directory paths for $name\n";
+      }
+    }
+    return [@$paths];
+  }
   my $value = defined $input && !ref $input ? "$input" : '';
   my $integer =
       $value =~ /\A(?:0|[1-9][0-9]*)\z/ && $value <= 9223372036854775807;

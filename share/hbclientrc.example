@@ -15,6 +15,11 @@
 
 [injector]
 
+# Generic excluded directory roots for local discovery. Use a single JSON
+# array of absolute paths, e.g. ["/example/Managed", "/example/Watch Folder"].
+# Keep machine-specific paths in the profile file, including offline volumes.
+# excluded_directories = []
+
 # Stop before either positive integer limit would be exceeded.
 # One dataset includes all intended changes for a single ih.
 # maximum_batch_datasets = 100

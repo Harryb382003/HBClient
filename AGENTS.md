@@ -57,4 +57,5 @@
 
 - Require a concrete compatibility need before preserving a legacy interface. Update callers, tests and development tools with the interface. Never retain a deprecated path solely to satisfy tests or hide a required argument behind a default.
 - Keep acquisition, business validation, culling and workload planning outside DB. Database methods own SQL record identification and retrieval, including generated and composite keys. The verified batch engine compares submitted projections by caller-supplied dataset identifiers. Keep a dataset and its children indivisible through rollback and retry.
+- Keep verification callbacks in their injector while they have one caller. When adding or revising an injector, and during periodic code reviews, compare its write and read-back callbacks with those of other injectors. Extract substantial repeated SQL interactions into a shared DB component once multiple callers need the same behavior. Keep injector-specific decisions with the caller.
 - When asked to commit, push the successful commit with `git push origin main` unless explicitly directed otherwise.

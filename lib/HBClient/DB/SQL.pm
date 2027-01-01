@@ -21,7 +21,7 @@ my %tables = (
     immutable   => ['ih'],
     numeric_key => {hbid => 1},
     fields      => [
-      qw(hbid ih md5 volume_uuid path size mtime keeper source discovered_on last_seen)
+      qw(hbid ih md5 volume_uuid path size mtime inode ctime keeper source discovered_on last_seen)
     ],
     update => 1,
   },

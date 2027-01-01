@@ -20,6 +20,7 @@ sub write_config ( $file, $text ) {
   close $out or die $!;
 }
 my %defaults = (
+                 excluded_directories     => [],
                  maximum_batch_datasets   => 100,
                  maximum_batch_operations => 10000,
                  sql_batch_size           => 100,
@@ -36,7 +37,7 @@ my %defaults = (
                  reserve_percent          => 2 );
 my $config = HBClient::Config->new( root => $root );
 for my $name ( sort keys %defaults ) {
-  is $config->get( $name ), $defaults{$name}, "default $name";
+  is_deeply $config->get( $name ), $defaults{$name}, "default $name";
 }
 ok !-e $path, 'default lookup does not create a user file';
 copy( 'share/hbclientrc.example', $path ) or die $!;
@@ -190,4 +191,28 @@ ok scalar( grep {/configuration_invalid/} <$log> ), 'classified by Errors.pm';
 close $log;
 eval { HBClient::Config->new( retain => 2 ) };
 like $@, qr/Unknown runtime setting/, 'obsolete key rejected';
+write_config(
+  $path,
+qq{[injector]\nexcluded_directories = ["/example/Backup #1", "/offline/old ; data"] # local\n}
+);
+my $paths = HBClient::Config->new( root => $root );
+is_deeply $paths->get( 'excluded_directories' ),
+    [ '/example/Backup #1', '/offline/old ; data' ],
+    'literal path characters and offline paths';
+is_deeply(
+           HBClient::Config->new(
+                                  root                 => $root,
+                                  excluded_directories => ['/custom']
+           )->get( 'excluded_directories' ),
+           ['/custom'],
+           'runtime list replaces profile' );
+
+for my $bad (
+              '{}',            'null', '["relative"]', '[null]',
+              '["/a\u0000b"]', '[{}]', 'bad' )
+{
+  write_config( $path, "[injector]\nexcluded_directories = $bad\n" );
+  eval { HBClient::Config->new( root => $root ) };
+  like $@, qr/line 2.*excluded_directories/, 'invalid exclusions rejected';
+}
 done_testing;
