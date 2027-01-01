@@ -3,6 +3,7 @@ use v5.40;
 use common::sense;
 
 use feature     qw(signatures);
+use Storable    qw(nfreeze);
 use Time::HiRes ();
 
 # Plan against a retained local scan. Require fresh announce inspection
@@ -176,15 +177,88 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
       $plan->{reason} = 'no_safe_choice';
       next;
     }
-    if ( keys %digests > 1 ) { $plan->{pass} = 'C'; next; }
+    $plan->{pass} = @eligible == 1 ? 'A' : 'B';
+    if ( keys %digests > 1 ) {
+
+      # Compare each representation once. Rank physical copies only after
+      # their representation has passed completeness.
+      my $complete = _complete_variants( $result->{decoded}, $ih, \%digests );
+      unless ( defined $complete ) {
+        $plan->{pass}   = 'deferred';
+        $plan->{reason} = 'missing_metadata';
+        next;
+      }
+      $plan->{complete_variants} = scalar keys %$complete;
+      unless ( keys %$complete ) {
+        $plan->{pass} = 'C';
+        next;
+      }
+      $plan->{pass} = 'C1';
+      if ( keys %$complete > 1 ) { ++$counts{C1_ties}; }
+      @eligible = grep { $complete->{$_->{md5}} } @eligible;
+    }
     my ( $best ) =
         sort { $a->{rank} <=> $b->{rank} || $a->{hbid} <=> $b->{hbid} }
         @eligible;
-    $plan->{pass}          = @eligible == 1 ? 'A' : 'B';
     $plan->{proposed_hbid} = $best->{hbid};
     $plan->{reason}        = $reasons[ $best->{rank} ];
   }
   for my $plan ( values %plans ) { ++$counts{$plan->{pass}}; }
   return {plans => \%plans, counts => \%counts};
+}
+
+# Each representation is a subset of the union of distinct path/value
+# pairs. Equal cardinality therefore proves coverage. Never log these keys:
+# the outer dictionary can contain authenticated URLs.
+sub _complete_variants ( $decoded, $ih, $digests ) {
+  local $Storable::canonical = 1;
+  my ( %union, %sizes );
+  for my $md5 ( keys %$digests ) {
+    my $record = $decoded->{$md5};
+    unless ( $record && $record->{ih} eq $ih && ref $record->{outer} eq 'HASH' )
+    {
+      return undef;
+    }
+    my %items;
+    my @pending = ( [ $record->{outer}, [] ] );
+    while ( @pending ) {
+      my ( $dict, $path ) = @{pop @pending};
+      for my $key ( keys %$dict ) {
+        if (
+             !@$path
+             && (    $key eq 'creation date'
+                  || $key eq 'created by'
+                  || $key eq 'modification date' ) )
+        {
+          next;
+        }
+        my $value = $dict->{$key};
+        if ( !ref $value && !length $value ) { next; }
+        my $location = [ @$path, $key ];
+        if ( ref $value eq 'HASH' ) {
+          push @pending, [ $value, $location ];
+          next;
+        }
+
+        # Only taglist has set semantics. Keep tiers and unknown lists
+        # ordered, and distinguish integer references from byte strings.
+        if (    @$path == 1
+             && $path->[0] eq 'metadata'
+             && $key eq 'taglist'
+             && ref $value eq 'ARRAY' )
+        {
+          for my $tag ( @$value ) {
+            $items{nfreeze( [ $location, 'tag', $tag ] )} = 1;
+          }
+        } else {
+          $items{nfreeze( [ $location, 'value', $value ] )} = 1;
+        }
+      }
+    }
+    $sizes{$md5} = scalar keys %items;
+    for my $item ( keys %items ) { $union{$item} = 1; }
+  }
+  my $required = scalar keys %union;
+  return {map { $_ => 1 } grep { $sizes{$_} == $required } keys %sizes};
 }
 1;

@@ -45,6 +45,12 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 - Classify by key and context. CORE covers the base v1 and v2 specifications. EXTENSION covers identified extensions, with their source recorded. OBSERVED covers encountered keys whose meaning or authority has not been established. HBC covers values calculated, assigned or maintained by HBClient, including ih, hbid and file_count. Describe how each HBC field is obtained instead of creating separate derived and internal categories.
 - Distinguish key classification from value availability, requiredness, edit permission and SQL storage. Keep incomplete discoveries possible. Preserve unknown keys and tally them by distinct ih. Separate dynamic dictionary entries and importer-generated labels from actual metainfo keys.
 
+## Keeper provenance
+
+- Preserve the original top-level `creation date` and `created by` values verbatim when present, including across HBClient rewrites. If absent, an otherwise necessary consolidation may supply them from another candidate. Missing or competing provenance never affects completeness, ranking or tie-breaking and never triggers a conflict, consolidation or rewrite on its own.
+- Record a separate HBClient `modification date` only on a successful metainfo rewrite. Ignore it for keeper selection. Selection, copying and relocation leave the dates unchanged. Keep all such edits outside the original encoded `info` dictionary.
+- Use `created by` for statistical analysis by distinct ih. Group creator families and versions only for reporting. Treat creator popularity as one signal for migration priorities and compare it with installed-client discovery when available.
+
 ## Payloads, references and participation
 
 - Keep three independent nouns. A torrent (ih) describes expected content. An occurrence (hbid) identifies an instance of that torrent. A payload is actual data on disk and may be discovered before any matching torrent. Distinguish the .torrent keeper from the payload.

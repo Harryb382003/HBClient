@@ -107,7 +107,28 @@ is $mixed->{plans}{2}{pass}, 'deferred',
     'combined evidence alone cannot serve second tracker';
 $add->( 'D', $bytes . '7:comment1:y' . $info );
 $refresh->();
-is $plan->()->{pass}, 'C', 'metadata conflict deferred';
+is $plan->()->{pass}, 'C1', 'additional comment completes the representation';
+my $winner = $plan->()->{proposed_hbid};
+is $db->{dbh}
+    ->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
+                       undef, $winner ),
+    'D.torrent', 'complete copy outranks incomplete existing keeper';
+my $saved = $result->{decoded};
+$result->{decoded} = {};
+is $plan->()->{reason}, 'missing_metadata',
+    'incomplete inspection cannot authorize C1';
+$result->{decoded} = $saved;
+$add->( 'F', $bytes . '7:comment1:y10:created by1:a13:creation datei1e' . $info
+);
+$refresh->();
+my $second = $db->{dbh}->selectrow_array(
+                "SELECT hbid FROM torrent_occurrences WHERE path='F.torrent'" );
+is $plan->()->{complete_variants}, 2, 'provenance ignored';
+is $plan->( {$second => 1} )->{proposed_hbid}, $second,
+    'managed preference breaks a completeness tie';
+$add->( 'E', $bytes . '7:comment1:z' . $info );
+$refresh->();
+is $plan->()->{pass}, 'C', 'competing comments deferred';
 ok !defined $plan->()->{proposed_hbid}, 'no provisional winner for C';
 open my $changed, '>>', "$root/D.torrent" or die $!;
 print $changed 'x';
@@ -117,4 +138,51 @@ is $db->{dbh}->selectrow_array(
            'SELECT keeper_hbid FROM torrent_trackers WHERE relationship_id=1' ),
     1, 'existing designation intact';
 $db->close;
+
+# Exercise completeness independently from filesystem ranking.
+my $winners = sub ( $left, $right ) {
+  my $ih = 'a' x 40;
+  my $variants =
+      {a => {ih => $ih, outer => $left}, b => {ih => $ih, outer => $right}};
+  my $complete =
+      HBClient::Keeper::Selection::_complete_variants( $variants, $ih,
+                                                       {a => 1, b => 1} );
+  return [ sort keys %$complete ];
+};
+is_deeply $winners->(
+                      {metadata => {taglist => [qw(x y x)]}},
+                      {metadata => {taglist => [qw(y x)]}}
+    ),
+    [qw(a b)], 'tag order and exact duplicates ignored';
+is_deeply $winners->(
+                      {metadata => {taglist => ['x']}},
+                      {metadata => {taglist => [qw(x y)]}}
+    ),
+    ['b'], 'full tag union required';
+is_deeply $winners->(
+                      {metadata => {taglist => ['x']}},
+                      {metadata => {taglist => ['X']}}
+    ),
+    [], 'case-sensitive tags remain distinct';
+is_deeply $winners->(
+                      {metadata => {title => 'a'}},
+                      {metadata => {title => 'a', unknown => {key => '0'}}}
+    ),
+    ['b'], 'nested unfamiliar values retained';
+is_deeply $winners->( {'metadata.title' => 'a'}, {metadata => {title => 'a'}} ),
+    [], 'dictionary paths do not collide';
+is_deeply $winners->(
+                      {metadata => {'created by' => 'a'}},
+                      {metadata => {'created by' => 'b'}}
+    ),
+    [], 'provenance skip applies only at root';
+is_deeply $winners->(
+                      {'announce-list' => [ ['a'], ['b'] ]},
+                      {'announce-list' => [ ['b'], ['a'] ]}
+    ),
+    [], 'announce tiers retain order';
+is_deeply $winners->( {comment => 'a'}, {metadata => {title => 'b'}} ), [],
+    'complementary fields have no winner';
+is_deeply $winners->( {x => [ 'a', 'b' ]}, {x => [ 'b', 'a' ]} ), [],
+    'unknown list order preserved';
 done_testing;

@@ -72,6 +72,10 @@
 - [ ] Implement a shared runtime query API and persistent pending-decision queue. Coalesce repeated questions about the same subject. Present outstanding decisions when an interface connects and distinguish Decide Later from an explicit refusal.
 - [ ] Exercise unknown volumes, UUID conflicts, optional managed copies and payloads belonging to previously removed torrents. Test restart, frontend disconnect, duplicate prompts, stale answers and uninterrupted unrelated work.
 
+## Client popularity census
+
+- [ ] Tally top-level `created by` across the inventory by distinct `ih`, ignoring duplicate copies. Preserve raw values and group families and versions for reports only. Show missing, unrecognized and conflicting values separately so multiple variants do not inflate totals. Compare creator prevalence with installation-time client discovery when prioritizing migration support. A torrent creator may use another client for downloading or seeding.
+
 ## Metadata consolidation
 
 - [ ] Pass unresolved competing values to generic diagnostics with the exact field name and enclosing dictionary path, ih and occurrence references. Verify that the field survives logging and is distinguished in the tally. Keep credentials out of diagnostics.
