@@ -125,3 +125,7 @@
 
 - [ ] Add specific handlers for missing_tracker_port, malformed_announce_path and announce_path_contamination. Keep original bytes and tier positions intact. Compare confirmed alternatives before proposing a port, spelling, case or suffix change. Never invent a UDP port or silently strip invisible characters such as U+200B.
 - [ ] Show a credential-free preview before applying a repair. Recheck domain ownership and quarantine, preserve the exact info dictionary, and verify the result offline. Defer ambiguous credentials and leave unrelated endpoints usable. Test with synthetic copies of the observed structures.
+
+## Tracker inactivity
+
+- [ ] When a tracker appears to have been unreachable for an extended period, ask once per logical tracker whether the user wants to do anything about it. Leave the actions and timing open for later discussion. Distinguish a persistent outage from local connectivity loss, an individual endpoint failure or a single unregistered torrent. Preserve torrents, metadata and payload links for possible reacquisition elsewhere. No automatic removal.

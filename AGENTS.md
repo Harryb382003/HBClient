@@ -105,3 +105,9 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 - Treat the live SQLite database, backups and .torrent keepers as sensitive plaintext. Use 0600 for database and backup files and 0700 for dedicated private directories. Do not change permissions on a shared installation or project root. Mask credentials in the GUI by default.
 - Bind secrets as SQL parameters. Exclude values, raw URLs, requests, bind parameters and database rows from logs, exceptions, diagnostic context, DEV reports and stderr. Use fixed messages and safe identifiers. Test with synthetic secrets, including failed writes and rotated logs.
 - Never require production databases, backups, credentials or original torrent files for routine bug reports. Build diagnostic exports from an allowlist of safe fields. Use synthetic reproductions for database problems.
+
+### Logical tracker identification
+
+- Prefer an existing confirmed endpoint assignment, then an explicitly recognized exact announce hostname. Keep unknown aliases pending. Treat historical endpoints as inactive until confirmed. Never infer ownership from a shared ih, passkey, hostname fragment or comment.
+- Comment and metadata links can support review. Treat info.source as historical evidence only. Report contradictory recognized source labels to DEV with the field name, preserve the original info bytes and continue acquisition.
+- Retain one relationship per ih and logical tracker independently of keeper selection. Assign an initial default only from a single unambiguous credential for that owner. Keep conflicting candidates available for review without choosing by frequency or discovery order. Existing defaults and explicit overrides take precedence. Acquisition never authorizes communication.

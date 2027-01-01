@@ -9,7 +9,16 @@ use HBClient::Credentials;
 use HBClient::Torrent::Domains;
 
 my @identity = qw(scheme hostname port path_template);
+
+# Only explicitly reviewed announce hosts belong here. Never match a suffix.
+my %recognized = (
+                   'tracker.empornium.sx'   => 'Empornium',
+                   'tracker.happyfappy.net' => 'HappyFappy',
+                   'tracker.happyfappy.org' => 'HappyFappy',
+                   'pornbay.org'            => 'PornBay',
+                   'tracker.pornbay.wtf'    => 'PornBay', );
 my %messages = (
+    tracker_source_conflict  => 'info.source differs from announce ownership',
     unknown_tracker_endpoint => 'Confirm endpoint ownership before association',
     unknown_credential_format =>
         'Possible authentication data in an unfamiliar location',
@@ -23,8 +32,100 @@ my %messages = (
     trackerless_occurrence => 'No supported tracker found during inspection', );
 my %ports = ( http => 80, https => 443, wss => 443 );
 
+# Persist reviewed ownership and credential choices before preparing relationships.
+sub assign ( $class, $db, $inspection ) {
+  my ( %entries, %candidates, %assigned );
+  for my $observation ( values %{$inspection->{observations}} ) {
+    for my $entry ( @{$observation->{entries}} ) {
+      unless ( defined $entry->{endpoint_id} ) { next; }
+      if     ( $entry->{historical} || defined $entry->{recognized_name} ) {
+        $entries{$entry->{endpoint_id}} = $entry;
+      }
+      if (
+        defined $entry->{candidate_id}
+        && ( defined $entry->{tracker_id} || defined $entry->{recognized_name} )
+          )
+      {
+        push @{$candidates{$entry->{candidate_id}}}, $entry;
+      }
+    }
+  }
+  unless ( keys %entries || keys %candidates ) { return; }
+  $db->transaction(
+    sub {
+      my ( %defaults, %existing, %ids, %credentials );
+      for my $row (
+                    @{
+                      $db->select(
+                                table  => 'trackers',
+                                fields => [qw(tracker_id default_credential_id)]
+                      )} )
+      {
+        $defaults{$row->{tracker_id}} = $row->{default_credential_id};
+      }
+      for my $row (
+                    @{
+                      $db->select( table  => 'tracker_credentials',
+                                   fields => [qw(tracker_id credential_id)] )} )
+      {
+        $existing{$row->{tracker_id}}{$row->{credential_id}} = 1;
+      }
+      for my $id ( sort { $a <=> $b } keys %entries ) {
+        my $entry = $entries{$id};
+        my %set;
+        if ( $entry->{historical} ) { $set{status} = 'QUARANTINED'; }
+        else {
+          my $name  = $entry->{recognized_name};
+          my $owner = $entry->{tracker_id} // $ids{$name};
+          unless ( defined $owner ) {
+            $owner = $ids{$name} =
+                $db->insert(
+                           table   => 'trackers',
+                           records => [ {name => $name, discovered_on => time} ]
+            )->[0]{tracker_id};
+          }
+          $set{tracker_id} = $owner;
+          $assigned{$id} = $owner;
+        }
+        $db->update(
+                     table => 'tracker_endpoints',
+                     where => {endpoint_id => $id},
+                     set   => \%set );
+      }
+
+      # Keep every distinct candidate. A conflict must survive a later scan
+      # where only one of the competing files happens to be online.
+      for my $number ( sort { $a <=> $b } keys %candidates ) {
+        my $entry = $candidates{$number}[0];
+        my $owner = $entry->{tracker_id} // $assigned{$entry->{endpoint_id}};
+        my $id =
+            $entry->{credential_id}
+            // HBClient::Credentials->store( $db, $owner, 'passkey',
+                             $inspection->{credentials}->candidate( $number ) );
+        $existing{$owner}{$id}    = 1;
+        $credentials{$owner}{$id} = 1;
+        for my $item ( @{$candidates{$number}} ) {
+          $item->{credential_id} = $id;
+          $item->{tracker_id}    = $owner;
+        }
+      }
+      for my $owner ( keys %credentials ) {
+        if ( defined $defaults{$owner} || keys %{$existing{$owner}} != 1 ) {
+          next;
+        }
+        my ( $id ) = keys %{$credentials{$owner}};
+        $db->update(
+                     table => 'trackers',
+                     where => {tracker_id            => $owner},
+                     set   => {default_credential_id => $id} );
+      }
+      return {ok => 1};
+    } );
+}
+
 # An inspection supplies evidence only. No network, assignments or keeper edits.
 sub inspect ( $class, $db, $errors, $decoded, $groups ) {
+  my ( %owners, %names );
   my ( %observations, %traps, %known, %defaults, %pending );
   my $result = {observations => \%observations};
   unless ( keys %$decoded ) { return $result; }
@@ -41,10 +142,13 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
   }
   for my $row (
                 @{
-                  $db->select( table  => 'trackers',
-                               fields => [qw(tracker_id default_credential_id)]
+                  $db->select(
+                           table  => 'trackers',
+                           fields => [qw(tracker_id name default_credential_id)]
                   )} )
   {
+    push @{$owners{$row->{name}}}, $row->{tracker_id};
+    $names{$row->{tracker_id}}    = $row->{name};
     $defaults{$row->{tracker_id}} = $row->{default_credential_id};
   }
   my %overrides;
@@ -182,6 +286,13 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
       my $tracker  = $endpoint->{tracker_id};
       @$entry{qw(endpoint_id tracker_id)} =
           @$endpoint{qw(endpoint_id tracker_id)};
+      if ( $host eq 'torrents.empornium.me' ) {
+        $entry->{historical} = 1;
+        $entry->{status}     = 'QUARANTINED';
+        $reason              = 'blocked';
+        $trap->( 'quarantined_endpoint', $key, $entry );
+        next;
+      }
       if ( ( $endpoint->{status} // '' ) =~ /\A(?:RETIRED|QUARANTINED)\z/ ) {
         $entry->{status} = 'QUARANTINED';
         $reason = 'blocked';
@@ -193,8 +304,24 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
         next;
       }
       $entry->{status} = 'PENDING';
-      unless ( defined $tracker ) {
-        $trap->( 'unknown_tracker_endpoint', $key, $entry );
+      my $name = defined $tracker ? $names{$tracker} : $recognized{$host};
+      if ( !defined $tracker && defined $name && $scheme =~ /\Ahttps?\z/ ) {
+        my $matches = $owners{$name} // [];
+        if ( @$matches == 1 ) {
+          $tracker = $entry->{tracker_id} = $matches->[0];
+        }
+        if ( @$matches <= 1 ) { $entry->{recognized_name} = $name; }
+      }
+      unless ( defined $tracker || defined $entry->{recognized_name} ) {
+        unless ( defined $entry->{endpoint_id} ) {
+          $trap->( 'unknown_tracker_endpoint', $key, $entry );
+        }
+      } elsif (    ( $decoded->{$md5}{info_source} // '' ) eq 'Emp'
+                && defined $name
+                && $name ne 'Empornium' )
+      {
+        _record( \%traps, "source/$ih/$name", 'tracker_source_conflict',
+                 $entry, $md5, $ih, scalar @$copies );
       }
       if ( $scheme eq 'wss' ) {
         $entry->{status} = 'UNSUPPORTED';
@@ -202,7 +329,7 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
         next;
       }
       if ( defined $token ) {
-        my $owner = $tracker // "pending:$key";
+        my $owner = $tracker // $entry->{recognized_name} // "pending:$key";
         my ( $candidate, $id ) = $credentials->capture( $owner, $token );
         $entry->{candidate_id} = $candidate;
         my $expected =

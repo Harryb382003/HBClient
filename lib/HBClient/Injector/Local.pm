@@ -225,6 +225,32 @@ sub retain ( $self, $result ) {
   my $inspection = $result->{inspection};
   $result->{counts}{endpoints_inserted} =
       HBClient::Injector::Announce->retain( $db, $inspection );
+  HBClient::Injector::Announce->assign( $db, $inspection );
+  my ( %owner, %linked );
+  for my $row (
+                @{
+                  $db->select(
+                       table  => 'tracker_endpoints',
+                       fields => [qw(endpoint_id tracker_id status port scheme)]
+                  )} )
+  {
+    if (    defined $row->{tracker_id}
+         && defined $row->{port}
+         && $row->{scheme} ne 'wss'
+         && $row->{status} !~ /^(RETIRED|QUARANTINED)$/ )
+    {
+      $owner{$row->{endpoint_id}} = $row->{tracker_id};
+    }
+  }
+  for my $row (
+                @{
+                  $db->select( table  => 'torrent_trackers',
+                               fields => [qw(ih tracker_id)] )} )
+  {
+    if ( defined $row->{tracker_id} ) {
+      $linked{$row->{ih}}{$row->{tracker_id}} = 1;
+    }
+  }
   my @position = qw(field tier position endpoint_id);
   my ( %required, %stored );
   for my $data ( values %$changes ) {
@@ -265,6 +291,26 @@ sub retain ( $self, $result ) {
       ++$index;
     }
     $data->{announces} = \@links;
+
+    # Keep all independent tracker relationships, even across identical copies.
+    my $ih = $data->{occurrences}[0]{ih};
+    my %needed;
+    for my $link ( @links ) {
+      my $tracker = $owner{$link->{endpoint_id}};
+      if ( defined $tracker && !$linked{$ih}{$tracker} ) {
+        $needed{$tracker} = 1;
+      }
+    }
+    if ( keys %needed ) {
+      $data->{tracker_relationships} = [
+        map {
+          {
+           ih            => $ih,
+           tracker_id    => $_,
+           discovered_on => time,
+           status        => 'PENDING'}
+        } sort { $a <=> $b } keys %needed ];
+    }
   }
   my %cost = map { $_ => $self->{batch}->required_operations( $changes->{$_} ) }
       keys %$changes;
@@ -327,7 +373,12 @@ sub retain ( $self, $result ) {
         $db->prune_announces( $id, [ values %{$previous{$id}} ] );
       }
     }
-    return {ih => $ih, hbids => \@ids};
+    my $relationships = [];
+    if ( $data->{tracker_relationships} ) {
+      $relationships = $db->insert( table   => 'torrent_trackers',
+                                    records => $data->{tracker_relationships} );
+    }
+    return {ih => $ih, hbids => \@ids, relationships => $relationships};
   };
   my $read = sub ( $identities ) {
     my @ids = map { @{$_->{hbids}} } values %$identities;
@@ -346,9 +397,23 @@ sub retain ( $self, $result ) {
                              where  => {hbid => \@ids} );
     my %ordered;
     for my $link ( @$links ) { push @{$ordered{delete $link->{hbid}}}, $link; }
-    my %actual = map { $_->{ih} => {torrent => $_} } @$torrents;
+    my @relationships = map {
+      map { $_->{relationship_id} }
+          @{$_->{relationships}}
+    } values %$identities;
+    my $saved = $db->select(
+             table  => 'torrent_trackers',
+             fields => [qw(relationship_id ih tracker_id discovered_on status)],
+             where  => {relationship_id => \@relationships} );
+    my %relationships = map { $_->{relationship_id} => $_ } @$saved;
+    my %actual        = map { $_->{ih} => {torrent => $_} } @$torrents;
 
     for my $ih ( keys %$identities ) {
+      my $ids = $identities->{$ih}{relationships};
+      if ( @$ids ) {
+        $actual{$ih}{tracker_relationships} =
+            [ map { $relationships{$_->{relationship_id}} } @$ids ];
+      }
       my @announces;
       my $index = 0;
       for my $id ( @{$identities->{$ih}{hbids}} ) {

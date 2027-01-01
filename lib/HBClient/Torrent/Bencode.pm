@@ -38,6 +38,10 @@ sub decode ( $class, $bytes, %options ) {
     if ( $v2 && $v1 ) { $result->{ih_v2} = sha256_hex( $raw ); }
     $result->{outer} = $outer;
 
+    if ( defined $context->{source} ) {
+      $result->{info_source} = $context->{source};
+    }
+
     if ( $context->{deep} ) {
       my $info = delete $outer->{info};
       $result->{info} = $info;
@@ -250,7 +254,11 @@ sub _dictionary ( $context, $level, $keep ) {
         $level == 2 && defined $context->{start} && !defined $context->{length};
     my $version = $identity_field && $key eq 'meta version';
     if ( $identity_field && $key eq 'pieces' ) { $context->{pieces} = 1; }
-    my $value = _value( $context, $level + 1, $keep || $version );
+
+    # A source string can explain provenance without allocating the manifest.
+    my $source = $identity_field && $key eq 'source' && /\G(?=[0-9])/gc;
+    my $value  = _value( $context, $level + 1, $keep || $version || $source );
+    if ( $source ) { $context->{source} = $value; }
     if ( $version ) {
       unless ( ref $value eq 'SCALAR' && $$value eq '2' ) {
         die "Invalid meta version\n";
