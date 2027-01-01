@@ -51,7 +51,7 @@ $mixed->{files}{"$dir/b.torrent"}{permission} = 'include';
 my $preview = $injector->compare( $mixed );
 my ( $key ) = keys %{$preview->{changes}};
 is( scalar @{$preview->{changes}{$key}{occurrences}},
-    2, 'writable copy not retained as protected' );
+    3, 'retain the writable representative alongside both protected copies' );
 my $first = $injector->compare( $scan->() );
 is( $first->{counts}{hashed},      3, 'hash each new location' );
 is( $first->{counts}{decoded},     2, 'decode once per digest' );

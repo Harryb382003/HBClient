@@ -12,7 +12,8 @@ use HBClient::Source::Local;
 use HBClient::Torrent::Bencode;
 
 my @stat_fields = qw(inode size mtime ctime);
-my @fields      = ( qw(hbid ih md5 volume_uuid path), @stat_fields );
+my @fields =
+    ( qw(hbid ih md5 volume_uuid path announce_inspected_on), @stat_fields );
 
 sub new ( $class, %options ) {
   my ( $db, $errors ) = @options{qw(db errors)};
@@ -38,6 +39,7 @@ sub compare ( $self, $scan, %options ) {
        %changes,   %issues, %variants, %variant_ih, %decoded );
   my %counts = map { $_ => 0 }
       qw(unchanged hashed decoded duplicates failed variant_occurrences variant_decode_us);
+  my ( %inspected, %writable, %existing );
   my $inventory =
       $db->select( table => 'torrent_occurrences', fields => \@fields );
   for my $old ( @$inventory ) {
@@ -49,6 +51,9 @@ sub compare ( $self, $scan, %options ) {
     unless ( defined $md5 ) { next; }
     if     ( exists $digest{$md5} && $digest{$md5} ne $ih ) {
       $ambiguous{$md5} = 1;
+    }
+    if ( defined $old->{announce_inspected_on} ) {
+      $inspected{$md5} //= $old->{hbid};
     }
     $digest{$md5} = $ih;
   }
@@ -90,9 +95,11 @@ sub compare ( $self, $scan, %options ) {
       }
       $ih = $digest{$md5};
 
-      # Explicit backfill for profiles with fingerprints predating inspection.
-      if ( !defined $ih
-           || ( $options{inspect_known} && !exists $decoded{$md5} ) )
+      # Backfill older profiles once, even if their stat fingerprint matches.
+      if (
+           !defined $ih
+           || ( ( $options{inspect_known} || !exists $inspected{$md5} )
+                && !exists $decoded{$md5} ) )
       {
         unless ( defined $bytes ) {
           $bytes = HBClient::Source::Local->acquire( $path, $file );
@@ -163,22 +170,35 @@ sub compare ( $self, $scan, %options ) {
     push @$members, $path;
     if ( $variants{$md5} ) { ++$counts{variant_occurrences}; }
 
-    # A protected duplicate is expected to remain on disk. Persist its own
-    # fingerprint even when another location supplied the decoded identity.
-    if ( $mode ne 'readonly' || $unchanged ) { next; }
+    # Keep every protected location and one writable representative per
+    # digest. Prefer an existing path over a newly discovered earlier name.
+    if ( $mode eq 'include' && $old ) { $existing{$md5} = 1; }
+    if (    $unchanged
+         && defined $old->{announce_inspected_on}
+         && !$options{inspect_known} )
+    {
+      next;
+    }
     my $row = {
-               ih          => $ih,
-               md5         => $md5,
-               volume_uuid => $uuid,
-               path        => $relative,
-               last_seen   => $now,
+               ih                    => $ih,
+               md5                   => $md5,
+               volume_uuid           => $uuid,
+               path                  => $relative,
+               last_seen             => $now,
+               announce_inspected_on => $now,
                map { $_ => $file->{$_} } @stat_fields};
     if   ( $old ) { $row->{hbid}          = $old->{hbid}; }
     else          { $row->{discovered_on} = $now; $row->{source} = 'local'; }
     unless ( $known{$ih} ) {
       $changes{$ih}{torrent} = {ih => $ih, discovered_on => $now};
     }
-    push @{$changes{$ih}{occurrences}}, $row;
+    if ( $mode eq 'include' && !$old ) { $writable{$md5} //= $row; }
+    else { push @{$changes{$ih}{occurrences}}, $row; }
+  }
+  for my $md5 ( sort keys %writable ) {
+    if ( $existing{$md5} ) { next; }
+    my $row = $writable{$md5};
+    push @{$changes{$row->{ih}}{occurrences}}, $row;
   }
   my $inspection =
       HBClient::Injector::Announce->inspect( $db, $self->{errors}, \%decoded,
@@ -188,6 +208,7 @@ sub compare ( $self, $scan, %options ) {
   $counts{variant_ih}           = scalar keys %variant_ih;
   $counts{identities}           = scalar keys %groups;
   return {
+          inspected  => \%inspected,
           inspection => $inspection,
           groups     => \%groups,
           changes    => \%changes,
@@ -196,14 +217,59 @@ sub compare ( $self, $scan, %options ) {
           counts     => \%counts};
 }
 
-# Commit each ih and its protected occurrences together. Read back only
-# the hbids allocated or updated by the current verification attempt.
+# Endpoint IDs are shared. Occurrence IDs and their ordered positions are
+# allocated and verified together inside each ih's rollback boundary.
 sub retain ( $self, $result ) {
-  my $db      = $self->{db};
-  my $changes = $result->{changes};
+  my $db         = $self->{db};
+  my $changes    = $result->{changes};
+  my $inspection = $result->{inspection};
+  $result->{counts}{endpoints_inserted} =
+      HBClient::Injector::Announce->retain( $db, $inspection );
+  my @position = qw(field tier position endpoint_id);
+  my ( %required, %stored );
+  for my $data ( values %$changes ) {
+    for my $row ( @{$data->{occurrences}} ) {
+      if     ( defined $row->{hbid} ) { $required{$row->{hbid}} = 1; }
+      unless ( exists $inspection->{observations}{$row->{md5}} ) {
+        my $source = $result->{inspected}{$row->{md5}};
+        unless ( defined $source ) { die "Missing announce inspection\n"; }
+        $required{$source} = 1;
+      }
+    }
+  }
+
+  # A new byte-identical copy can inherit positions without reading the file
+  # again. Snapshot these before changing any previously inspected occurrence.
+  my $prior = $db->select(
+                           table  => 'torrent_announces',
+                           fields => [ 'hbid', @position ],
+                           where  => {hbid => [ keys %required ]} );
+  for my $entry ( @$prior ) { push @{$stored{$entry->{hbid}}}, $entry; }
+  for my $data  ( values %$changes ) {
+    my $index = 0;
+    my @links;
+    for my $row ( @{$data->{occurrences}} ) {
+      my $md5         = $row->{md5};
+      my $observation = $inspection->{observations}{$md5};
+      my $entries =
+            $observation
+          ? $observation->{entries}
+          : ( $stored{$result->{inspected}{$md5}} // [] );
+      for my $entry ( @$entries ) {
+        unless ( defined $entry->{endpoint_id} ) { next; }
+        push @links,
+            {
+             occurrence_index => $index,
+             map { $_ => $entry->{$_} } @position};
+      }
+      ++$index;
+    }
+    $data->{announces} = \@links;
+  }
   my %cost = map { $_ => $self->{batch}->required_operations( $changes->{$_} ) }
       keys %$changes;
-  my $plan  = $self->{batch}->plan( \%cost );
+  my $plan = $self->{batch}->plan( \%cost );
+  $result->{counts}{injection_batches} = scalar @{$plan->{batches}};
   my $total = 0;
   my $write = sub ( $ih, $data ) {
     my @ids;
@@ -233,6 +299,34 @@ sub retain ( $self, $result ) {
     if ( $data->{torrent} ) {
       $db->insert( table => 'torrents', records => [ $data->{torrent} ] );
     }
+    my ( %previous, @insert );
+    for my $id ( @ids ) {
+      for my $entry ( @{$stored{$id} // []} ) {
+        $previous{$id}{"$entry->{tier}/$entry->{position}"} = $entry;
+      }
+    }
+    for my $link ( @{$data->{announces}} ) {
+      my $id  = $ids[ delete $link->{occurrence_index} ];
+      my $old = delete $previous{$id}{"$link->{tier}/$link->{position}"};
+      unless ( $old ) { push @insert, {hbid => $id, %$link}; next; }
+      if     ( $old->{endpoint_id} != $link->{endpoint_id} ) {
+        $db->update(
+                     table => 'torrent_announces',
+                     where => {
+                               hbid => $id,
+                               map { $_ => $link->{$_} } qw(field tier position)
+                     },
+                     set => {endpoint_id => $link->{endpoint_id}} );
+      }
+    }
+    if ( @insert ) {
+      $db->insert( table => 'torrent_announces', records => \@insert );
+    }
+    for my $id ( keys %previous ) {
+      if ( keys %{$previous{$id}} ) {
+        $db->prune_announces( $id, [ values %{$previous{$id}} ] );
+      }
+    }
     return {ih => $ih, hbids => \@ids};
   };
   my $read = sub ( $identities ) {
@@ -246,8 +340,24 @@ sub retain ( $self, $result ) {
                                 table  => 'torrents',
                                 fields => [qw(ih discovered_on)],
                                 where  => {ih => [ keys %$identities ]} );
+    my $links = $db->select(
+                             table  => 'torrent_announces',
+                             fields => [ 'hbid', @position ],
+                             where  => {hbid => \@ids} );
+    my %ordered;
+    for my $link ( @$links ) { push @{$ordered{delete $link->{hbid}}}, $link; }
     my %actual = map { $_->{ih} => {torrent => $_} } @$torrents;
+
     for my $ih ( keys %$identities ) {
+      my @announces;
+      my $index = 0;
+      for my $id ( @{$identities->{$ih}{hbids}} ) {
+        for my $entry ( @{$ordered{$id} // []} ) {
+          push @announces, {occurrence_index => $index, %$entry};
+        }
+        ++$index;
+      }
+      $actual{$ih}{announces} = \@announces;
       $actual{$ih}{occurrences} =
           [ map { $by_id{$_} } @{$identities->{$ih}{hbids}} ];
     }
@@ -261,7 +371,7 @@ sub retain ( $self, $result ) {
                                write    => $write,
                                read     => $read );
     unless ( $report->{ok} && @{$report->{committed}} == keys %datasets ) {
-      die "Incomplete readonly retention\n";
+      die "Incomplete occurrence retention\n";
     }
     for my $ih ( @{$report->{committed}} ) {
       $total += @{$datasets{$ih}{occurrences}};

@@ -95,19 +95,20 @@ for my $options ( {create => 1}, {restore => 'unused'} ) {
   like $@, qr/read-only/, 'read-only prohibits creation or restore';
 }
 my $migrations = tempdir( CLEANUP => 1 );
-copy( 'share/migrations/0001_database.sql',          $migrations ) or die $!;
-copy( 'share/migrations/0002_backup_state.sql',      $migrations ) or die $!;
-copy( 'share/migrations/0003_backup_retry.sql',      $migrations ) or die $!;
-copy( 'share/migrations/0004_backup_events.sql',     $migrations ) or die $!;
-copy( 'share/migrations/0005_backup_retention.sql',  $migrations ) or die $!;
-copy( "share/migrations/0006_torrents.sql",          $migrations ) or die $!;
-copy( 'share/migrations/0007_occurrence_source.sql', $migrations ) or die $!;
-copy( 'share/migrations/0008_occurrence_stat.sql',   $migrations ) or die $!;
+copy( 'share/migrations/0001_database.sql',           $migrations ) or die $!;
+copy( 'share/migrations/0002_backup_state.sql',       $migrations ) or die $!;
+copy( 'share/migrations/0003_backup_retry.sql',       $migrations ) or die $!;
+copy( 'share/migrations/0004_backup_events.sql',      $migrations ) or die $!;
+copy( 'share/migrations/0005_backup_retention.sql',   $migrations ) or die $!;
+copy( "share/migrations/0006_torrents.sql",           $migrations ) or die $!;
+copy( 'share/migrations/0007_occurrence_source.sql',  $migrations ) or die $!;
+copy( 'share/migrations/0008_occurrence_stat.sql',    $migrations ) or die $!;
+copy( 'share/migrations/0012_announce_inventory.sql', $migrations ) or die $!;
 copy( 'share/migrations/0011_plaintext_credentials.sql', $migrations )
     or die $!;
 copy( 'share/migrations/0010_trackers.sql', $migrations ) or die $!;
 copy( 'share/migrations/0009_volumes.sql',  $migrations ) or die $!;
-open my $migration, '>', "$migrations/0012_added.sql" or die $!;
+open my $migration, '>', "$migrations/0013_added.sql" or die $!;
 print $migration 'CREATE TABLE added(id INTEGER);';
 close $migration;
 my $upgrade =
@@ -115,7 +116,7 @@ my $upgrade =
 eval { $upgrade->initialize( read_only => 1 ) };
 like $@, qr/requires migration/, 'no implicit reader migrations';
 ok !-d "$root/backups", 'no pre-migration backup from reader';
-is $upgrade->initialize->{schema_version}, 12,
+is $upgrade->initialize->{schema_version}, 13,
     'failed reader releases lock for upgrade';
 $upgrade->close;
 my $unsafe = tempdir( CLEANUP => 1 );

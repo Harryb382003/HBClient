@@ -74,7 +74,7 @@ my %tables = (
     immutable   => ['ih'],
     numeric_key => {hbid => 1},
     fields      => [
-      qw(hbid ih md5 volume_uuid path size mtime inode ctime source discovered_on last_seen)
+      qw(hbid ih md5 volume_uuid path size mtime inode ctime announce_inspected_on source discovered_on last_seen)
     ],
     update => 1,
   },
@@ -134,6 +134,22 @@ sub insert ( $self, %args ) {
         push @identities, $identity;
       }
       return \@identities;
+    } );
+}
+
+# Drop only stale positions for this occurrence. The keeper triggers
+# reject a refresh that would remove the last supporting endpoint.
+sub prune_announces ( $self, $hbid, $positions ) {
+  return $self->_sql_write(
+    sub {
+      my $delete =
+          $self->{dbh}->prepare(
+'DELETE FROM torrent_announces WHERE hbid=? AND field=? AND tier=? AND position=?'
+          );
+      for my $row ( @$positions ) {
+        $delete->execute( $hbid, @$row{qw(field tier position)} );
+      }
+      return scalar @$positions;
     } );
 }
 

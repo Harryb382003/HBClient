@@ -37,7 +37,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
                       fields => [ @identity, qw(endpoint_id tracker_id status) ]
                   )} )
   {
-    $known{join "\0", @$row{@identity}} = $row;
+    $known{join "\0", map { $_ // "" } @$row{@identity}} = $row;
   }
   for my $row (
                 @{
@@ -146,11 +146,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
         $trap->( 'malformed_announce_path', "$scheme/$host", $entry );
         next;
       }
-      unless ( defined $port ) {
-        $trap->( 'missing_tracker_port', "$scheme/$host", $entry );
-        next;
-      }
-      my $destination = "$scheme/$host/$port";
+      my $destination = join '/', $scheme, $host, $port // '';
       if ( $path =~ /[?#]/ ) {
         $trap->( 'unknown_credential_format', $destination, $entry );
         next;
@@ -179,8 +175,9 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
         $trap->( $condition, $destination, $entry );
         next;
       }
-      @$entry{@identity} = ( $scheme, $host, 0 + $port, $path );
-      my $key      = join "\0", @$entry{@identity};
+      @$entry{@identity} =
+          ( $scheme, $host, defined $port ? 0 + $port : undef, $path );
+      my $key      = join "\0", map { $_ // "" } @$entry{@identity};
       my $endpoint = $known{$key} // {};
       my $tracker  = $endpoint->{tracker_id};
       @$entry{qw(endpoint_id tracker_id)} =
@@ -189,6 +186,10 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
         $entry->{status} = 'QUARANTINED';
         $reason = 'blocked';
         $trap->( 'quarantined_endpoint', $key, $entry );
+        next;
+      }
+      unless ( defined $port ) {
+        $trap->( 'missing_tracker_port', $key, $entry );
         next;
       }
       $entry->{status} = 'PENDING';
@@ -296,6 +297,51 @@ m{(?:\A/[^/]+/announce(?:\.php)?/?\z|\A/announce(?:\.php)?/[^/]+/?\z)}i
           qw(field tier position endpoint_id tracker_id credential_id) );
   }
   return $result;
+}
+
+# Reconcile shared endpoints before allocating occurrence IDs. Only the
+# credential-free template crosses this boundary. IDs are published after
+# verification so rolled-back IDs cannot be reused on retry.
+sub retain ( $class, $db, $inspection ) {
+  my ( %new, %references );
+  my $now = time;
+  for my $observation ( values %{$inspection->{observations}} ) {
+    for my $entry ( @{$observation->{entries}} ) {
+      if ( defined $entry->{endpoint_id} || !defined $entry->{path_template} ) {
+        next;
+      }
+      my $key = join "\0", map { $_ // '' } @$entry{@identity};
+      push @{$references{$key}}, $entry;
+      $new{$key} //=
+          {discovered_on => $now, map { $_ => $entry->{$_} } @identity};
+    }
+  }
+  unless ( keys %new ) { return 0; }
+  my $report = $db->verified_batches(
+    \%new,
+    validate => sub ( $key, $data ) { return undef; },
+    write    => sub ( $key, $data ) {
+      return $db->insert( table => 'tracker_endpoints', records => [$data] )
+          ->[0];
+    },
+    read => sub ( $ids ) {
+      my @numbers = map { $_->{endpoint_id} } values %$ids;
+      my $rows = $db->select(
+                         table  => 'tracker_endpoints',
+                         fields => [ @identity, qw(discovered_on endpoint_id) ],
+                         where  => {endpoint_id => \@numbers} );
+      my %by_id = map { $_->{endpoint_id} => $_ } @$rows;
+      return {map { $_ => $by_id{$ids->{$_}{endpoint_id}} } keys %$ids};
+    } );
+  unless ( $report->{ok} && @{$report->{committed}} == keys %new ) {
+    die "Incomplete endpoint inventory\n";
+  }
+  for my $key ( keys %references ) {
+    my $id = $report->{identities}{$key}{endpoint_id};
+    unless ( defined $id ) { die "Missing verified endpoint ID\n"; }
+    for my $entry ( @{$references{$key}} ) { $entry->{endpoint_id} = $id; }
+  }
+  return scalar keys %new;
 }
 
 sub _record ( $traps, $key, $condition, $entry, $md5, $ih, $count ) {

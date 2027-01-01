@@ -75,13 +75,19 @@ sub required_operations ( $self, $changes ) {
   my $count = 0;
   for my $table ( keys %$changes ) {
     my $rows = $changes->{$table};
-    if    ( $table eq 'torrent' && ref $rows eq 'HASH' ) { ++$count; }
-    elsif ( ( $table eq 'files' || $table eq 'occurrences' )
+    if ( $table eq 'torrent' && ref $rows eq 'HASH' ) { ++$count; }
+    elsif (
+            (
+                 $table eq 'files'
+              || $table eq 'occurrences'
+              || $table eq 'announces'
+              || $table eq 'tracker_relationships' )
             && ref $rows eq 'ARRAY' )
     {
       $count += @$rows;
+    } else {
+      die "Unexpected change set\n";
     }
-    else { die "Unexpected change set\n"; }
   }
   return $count;
 }
