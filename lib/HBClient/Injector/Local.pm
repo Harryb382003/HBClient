@@ -1,0 +1,251 @@
+package HBClient::Injector::Local;
+use v5.40;
+use common::sense;
+
+use Digest::MD5 qw(md5_hex);
+use feature     qw(signatures);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use HBClient::Injector::Batch;
+use HBClient::Source::Local;
+use HBClient::Torrent::Bencode;
+
+my @stat_fields = qw(inode size mtime ctime);
+my @fields      = ( qw(hbid ih md5 volume_uuid path), @stat_fields );
+
+sub new ( $class, %options ) {
+  my ( $db, $errors ) = @options{qw(db errors)};
+  unless ( $db && $errors ) { die "Expected database and error handler\n"; }
+  return
+      bless {
+             db     => $db,
+             errors => $errors,
+             batch  =>
+                 HBClient::Injector::Batch->new(
+                                                 config => $options{config},
+                                                 errors => $errors
+                 )
+      }, $class;
+}
+
+# Classification only. No keeper choice or authorization to dispose of a
+# file follows from a matching digest, even on a writable volume.
+sub compare ( $self, $scan ) {
+  my $db = $self->{db};
+  my (
+       %locations, %digest, %known,    %ambiguous,  %groups,
+       %changes,   %issues, %variants, %variant_ih, %decoded );
+  my %counts = map { $_ => 0 }
+      qw(unchanged hashed decoded duplicates failed variant_occurrences variant_decode_us);
+  my $inventory =
+      $db->select( table => 'torrent_occurrences', fields => \@fields );
+  for my $old ( @$inventory ) {
+    my ( $ih, $md5 ) = @$old{qw(ih md5)};
+    $known{$ih} = 1;
+    if ( defined $old->{volume_uuid} && defined $old->{path} ) {
+      $locations{uc $old->{volume_uuid}}{$old->{path}} = $old;
+    }
+    unless ( defined $md5 ) { next; }
+    if ( exists $digest{$md5} && $digest{$md5} ne $ih ) {
+      $ambiguous{$md5} = 1;
+    }
+    $digest{$md5} = $ih;
+  }
+  my %seen;
+  my $now = time;
+  for my $path ( sort keys %{$scan->{files}} ) {
+    my $file = $scan->{files}{$path};
+    my ( $uuid, $relative, $mode ) = @$file{qw(volume_uuid path permission)};
+    unless (    defined $uuid
+             && defined $relative
+             && defined $mode
+             && $mode =~ /\A(?:include|readonly)\z/ )
+    {
+      next;
+    }
+    if ( $seen{$uuid}{$relative}++ ) { next; }
+    my $old = $locations{$uuid}{$relative};
+    my $md5;
+    my $ih;
+    my $condition = 'torrent_acquisition_failed';
+    my $unchanged =
+           $old
+        && defined $old->{md5}
+        && !grep { !defined $old->{$_} || $old->{$_} ne $file->{$_} }
+        @stat_fields;
+    my $ok = eval {
+      my $bytes;
+      if ( $unchanged ) {
+        ++$counts{unchanged};
+        $md5 = $old->{md5};
+      } else {
+        $bytes = HBClient::Source::Local->acquire( $path, $file );
+        $md5   = md5_hex( $bytes );
+        ++$counts{hashed};
+      }
+      if ( $ambiguous{$md5} ) {
+        $condition = 'ambiguous_md5';
+        die "Multiple identities for one fingerprint\n";
+      }
+      $ih = $digest{$md5};
+      unless ( defined $ih ) {
+        ++$counts{decoded};
+        my $start = clock_gettime( CLOCK_MONOTONIC );
+        my $meta =
+            HBClient::Torrent::Bencode->decode( $bytes, mode => 'shallow' );
+        my $elapsed =
+            int( 1_000_000 * ( clock_gettime( CLOCK_MONOTONIC ) - $start ) );
+        unless ( $meta->{ok} ) {
+          $condition = 'torrent_decode_failed';
+          die "$meta->{problem}\n";
+        }
+        $ih = $meta->{ih};
+        if ( $known{$ih} || exists $groups{$ih} ) {
+          $variants{$md5}  = 1;
+          $variant_ih{$ih} = 1;
+          $counts{variant_decode_us} += $elapsed;
+          $self->{errors}->report(
+                  condition => 'known_ih_unrecognized_md5',
+                  severity  => 'NOTICE',
+                  scope     => 'TORRENT',
+                  operation => 'local acquisition',
+                  variant   => 'new metadata fingerprint',
+                  message => 'Previously observed ih with a new whole-file MD5',
+                  ih      => $ih,
+                  md5     => $md5,
+                  uuid    => $uuid,
+                  decode_us => $elapsed );
+        }
+        $decoded{$md5} = $meta;
+        $digest{$md5}  = $ih;
+      }
+
+      # Replacing a path with a different torrent cannot reassign its hbid.
+      if ( $old && $old->{ih} ne $ih ) {
+        $condition = 'occurrence_identity_changed';
+        die "Location now has a different ih\n";
+      }
+      1;
+    };
+    unless ( $ok ) {
+      my $reason = $@;
+      ++$counts{failed};
+      $issues{$path} = $condition;
+      $self->{errors}->report(
+                               condition => $condition,
+                               scope     => 'TORRENT',
+                               operation => 'local acquisition',
+                               message   => $reason,
+                               uuid      => $uuid,
+                               ih        => $ih,
+                               md5       => $md5,
+                               path      => $path );
+      next;
+    }
+    my $members = $groups{$ih}{$md5} //= [];
+    if ( @$members ) { ++$counts{duplicates}; }
+    push @$members, $path;
+    if ( $variants{$md5} ) { ++$counts{variant_occurrences}; }
+
+    # A protected duplicate is expected to remain on disk. Persist its own
+    # fingerprint even when another location supplied the decoded identity.
+    if ( $mode ne 'readonly' || $unchanged ) { next; }
+    my $row = {
+               ih          => $ih,
+               md5         => $md5,
+               volume_uuid => $uuid,
+               path        => $relative,
+               last_seen   => $now,
+               map { $_ => $file->{$_} } @stat_fields};
+    if   ( $old ) { $row->{hbid}          = $old->{hbid}; }
+    else          { $row->{discovered_on} = $now; $row->{source} = 'local'; }
+    unless ( $known{$ih} ) {
+      $changes{$ih}{torrent} = {ih => $ih, discovered_on => $now};
+    }
+    push @{$changes{$ih}{occurrences}}, $row;
+  }
+  $counts{variant_md5} = scalar keys %variants;
+  $counts{variant_ih}  = scalar keys %variant_ih;
+  $counts{identities}  = scalar keys %groups;
+  return {
+          groups  => \%groups,
+          changes => \%changes,
+          decoded => \%decoded,
+          issues  => \%issues,
+          counts  => \%counts};
+}
+
+# Commit each ih and its protected occurrences together. Read back only
+# the hbids allocated or updated by the current verification attempt.
+sub retain ( $self, $result ) {
+  my $db      = $self->{db};
+  my $changes = $result->{changes};
+  my %cost = map { $_ => $self->{batch}->required_operations( $changes->{$_} ) }
+      keys %$changes;
+  my $plan  = $self->{batch}->plan( \%cost );
+  my $total = 0;
+  my $write = sub ( $ih, $data ) {
+    my @ids;
+    my @new;
+    for my $row ( @{$data->{occurrences}} ) {
+      if ( defined $row->{hbid} ) {
+        my $id = delete $row->{hbid};
+        delete $row->{ih};
+        $db->update(
+                     table => 'torrent_occurrences',
+                     where => {hbid => $id},
+                     set   => $row );
+        push @ids, $id;
+      } else {
+        push @new, $row;
+        push @ids, undef;
+      }
+    }
+    if ( @new ) {
+      my $inserted =
+          $db->insert( table => 'torrent_occurrences', records => \@new );
+      my $index = 0;
+      for my $id ( @ids ) {
+        unless ( defined $id ) { $id = $inserted->[ $index++ ]{hbid}; }
+      }
+    }
+    if ( $data->{torrent} ) {
+      $db->insert( table => 'torrents', records => [ $data->{torrent} ] );
+    }
+    return {ih => $ih, hbids => \@ids};
+  };
+  my $read = sub ( $identities ) {
+    my @ids = map { @{$_->{hbids}} } values %$identities;
+    my $rows = $db->select(
+                      table  => 'torrent_occurrences',
+                      fields => [ @fields, qw(last_seen discovered_on source) ],
+                      where  => {hbid => \@ids} );
+    my %by_id = map { $_->{hbid} => $_ } @$rows;
+    my $torrents = $db->select(
+                                table  => 'torrents',
+                                fields => [qw(ih discovered_on)],
+                                where  => {ih => [ keys %$identities ]} );
+    my %actual = map { $_->{ih} => {torrent => $_} } @$torrents;
+    for my $ih ( keys %$identities ) {
+      $actual{$ih}{occurrences} =
+          [ map { $by_id{$_} } @{$identities->{$ih}{hbids}} ];
+    }
+    return \%actual;
+  };
+  for my $batch ( @{$plan->{batches}} ) {
+    my %datasets = map { $_ => $changes->{$_} } @{$batch->{keys}};
+    my $report = $db->verified_batch(
+                               \%datasets,
+                               validate => sub ( $ih, $data ) { return undef; },
+                               write    => $write,
+                               read     => $read );
+    unless ( $report->{ok} && @{$report->{committed}} == keys %datasets ) {
+      die "Incomplete readonly retention\n";
+    }
+    for my $ih ( @{$report->{committed}} ) {
+      $total += @{$datasets{$ih}{occurrences}};
+    }
+  }
+  return $total;
+}
+1;

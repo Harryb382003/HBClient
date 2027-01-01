@@ -259,3 +259,11 @@ Run a one-time inventory with Perlbrew Perl from the checkout.
     perl -Ilib DEV/bin/discover-local --readonly-unknown "$HOME" /Volumes/*
 
 This uses a disposable registry. The flag temporarily permits read-only discovery on undecided volumes. Explicit permissions and directory exclusions still apply. Exit status 2 indicates incomplete discovery or failed path verification.
+
+## Local fingerprint comparison
+
+Run `perl -Ilib DEV/bin/precull-local "$HOME" /Volumes/*` with Perlbrew Perl. This two-pass dry run uses a disposable database and diagnostic directory. It closes and reopens the database between passes, traverses eligible roots again and treats undecided volumes as readonly for the run. Explicit exclusions still apply. Exit status 2 means some paths or records could not be processed.
+
+Pass the discovery result to `HBClient::Injector::Local->compare` on an injector instance. It checks the volume UUID and relative path, then inode, size, mtime and ctime. Stable fingerprints reuse stored identities. Changed and new files are read once, checked for changes and grouped by whole-file MD5 and ih. The first shallow decode of an unfamiliar MD5 for an already observed ih produces a `known_ih_unrecognized_md5` notice. Counts include identities observed earlier in the same pass. They cannot distinguish old discarded metadata from a genuinely new variant.
+
+Call `retain` with that comparison to persist identified readonly occurrences in verified batches. Each protected path keeps its own hbid. Unchanged occurrences require no writes. A changed ih at an existing path is deferred for reconciliation. Writable candidates remain available for later keeper selection. Shallow identification does not validate a payload manifest or authorize filesystem cleanup.

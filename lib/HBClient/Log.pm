@@ -39,9 +39,9 @@ s{\b(?:authorization|proxy-authorization|set-cookie|cookie|username|(?:api|acces
 sub context ( %fields ) {
   my %safe;
   for my $key (
-           qw(command operation operation_status category plan batch task volume
-           uuid ih size torrent_name keeper_path destination_path http_code
-           attempt errno child_status cause parent_event_id) )
+    qw(command operation operation_status category plan batch task volume
+    uuid ih md5 decode_us size torrent_name keeper_path destination_path http_code
+    attempt errno child_status cause parent_event_id) )
   {
     if ( defined $fields{$key} && !ref $fields{$key} ) {
       $safe{$key} = clean( $fields{$key} );

@@ -1,0 +1,62 @@
+use v5.40;
+use common::sense;
+
+use File::Temp  qw(tempdir);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+
+use HBClient::Config;
+use HBClient::DB::Core;
+use HBClient::Errors;
+use HBClient::Injector::Local;
+use HBClient::Injector::Volume;
+use HBClient::Source::Core;
+
+unless ( @ARGV ) { die "Supply discovery roots\n"; }
+$| = 1;
+my $root   = tempdir( CLEANUP => 1 );
+my $db     = HBClient::DB::Core->new( root => $root );
+my $errors = HBClient::Errors->new( root           => $root );
+my $config = HBClient::Config->new( unknown_volume => 'readonly' );
+my $injector =
+    HBClient::Injector::Local->new(
+                                    db     => $db,
+                                    errors => $errors,
+                                    config => $config );
+my $source  = HBClient::Source::Core->new( config => $config );
+my $partial = 0;
+
+for my $pass ( 1, 2 ) {
+  if   ( $pass == 1 ) { $db->db_create; }
+  else                { $db->initialize; }
+  my $start = clock_gettime( CLOCK_MONOTONIC );
+  my $scan  = HBClient::Injector::Volume->discover( $db, $source, \@ARGV );
+  my $found = clock_gettime( CLOCK_MONOTONIC );
+  my %failures;
+  for my $failure ( @{$scan->{failures}} ) {
+    ++$failures{"$failure->{operation}: $failure->{message}"};
+  }
+  for my $reason ( sort keys %failures ) { say "$failures{$reason} $reason"; }
+  my $paths = scalar keys %{$scan->{files}};
+  printf "Pass %d: %d paths, %d exclusions, %d volumes, %.2fs discovery\n",
+      $pass, $paths, scalar( keys %{$scan->{pruned}} ),
+      scalar( keys %{$scan->{volumes}} ), $found - $start;
+  for my $entry ( values %{$scan->{volume_plan}{registry}} ) {
+    say "$entry->{name}: $entry->{availability} $entry->{permission}";
+  }
+  my $result    = $injector->compare( $scan );
+  my $processed = clock_gettime( CLOCK_MONOTONIC );
+  my $counts    = $result->{counts};
+  for my $key ( sort keys %$counts ) { say "$key $counts->{$key}"; }
+  my %issues;
+  for my $issue ( values %{$result->{issues}} ) { ++$issues{$issue}; }
+  for my $key   ( sort keys %issues )           { say "$key $issues{$key}"; }
+  if ( %issues || %failures ) { $partial = 1; }
+  my $written = $injector->retain( $result );
+  my $saved   = clock_gettime( CLOCK_MONOTONIC );
+  $db->verify;
+  my $rows = $db->select( table => 'torrent_occurrences', fields => ['hbid'] );
+  printf "%.2fs acquisition, %.2fs persistence, %d writes, %d retained\n",
+      $processed - $found, $saved - $processed, $written, scalar @$rows;
+  $db->close;
+}
+exit( $partial ? 2 : 0 );

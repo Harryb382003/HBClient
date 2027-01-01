@@ -3,6 +3,7 @@ use v5.40;
 use common::sense;
 
 use Errno   ();
+use Fcntl   qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use feature qw(signatures);
 use File::Spec;
 use Time::HiRes ();
@@ -24,6 +25,43 @@ sub new ( $class, %options ) {
     }
   }
   return bless {excluded => [@$directories], errors => $errors}, $class;
+}
+
+# The discovery stat is a precondition, not a guarantee that the pathname
+# still denotes the same object. Check both the handle and the path.
+sub acquire ( $class, $path, $expected ) {
+  sysopen( my $handle, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
+      or die "Open failed: $!\n";
+  binmode $handle;
+  my $bytes = '';
+  for my $stage ( qw(before after pathname) ) {
+    my @stat =
+        $stage eq 'pathname'
+        ? Time::HiRes::lstat( $path )
+        : Time::HiRes::stat( $handle );
+    unless (    @stat
+             && ( $stat[2] & 0170000 ) == 0100000
+             && $stat[0] == $expected->{device}
+             && $stat[1] == $expected->{inode}
+             && $stat[7] == $expected->{size}
+             && sprintf( '%.0f', $stat[9] * 1_000_000 ) eq $expected->{mtime}
+             && sprintf( '%.0f', $stat[10] * 1_000_000 ) eq $expected->{ctime} )
+    {
+      die "File changed during acquisition\n";
+    }
+    if ( $stage eq 'before' ) {
+      while ( length( $bytes ) < $expected->{size} ) {
+        my $count = sysread( $handle, $bytes, 131072, length $bytes );
+        unless ( defined $count ) { die "Read failed: $!\n"; }
+        unless ( $count )         { die "Short read\n"; }
+      }
+      if ( length( $bytes ) != $expected->{size} ) {
+        die "File grew during read\n";
+      }
+    }
+  }
+  close $handle or die "Close failed: $!\n";
+  return $bytes;
 }
 
 sub discover ( $self, $roots, $resolver ) {
