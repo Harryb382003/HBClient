@@ -24,7 +24,7 @@ my $db      = HBClient::DB::Core->new( root => $root );
 my $profile = $db->initialize;
 is $profile->{database_id}, $original->{database_id},
     'upgrade preserves identity';
-is $profile->{schema_version}, 10, 'torrent schema installed';
+is $profile->{schema_version}, 11, 'torrent schema installed';
 my $dbh = $db->{dbh};
 my ( $first, $hybrid, $alias, $pure, $missing ) =
     ( 'a' x 40, 'b' x 40, 'c' x 64, 'd' x 64, 'e' x 40 );

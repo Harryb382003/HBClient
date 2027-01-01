@@ -30,15 +30,10 @@ $db->transaction(
     return {ok => 1};
   } );
 add( 'trackers', map { {name => $_, discovered_on => 1} } qw(First Second) );
-add(
-  'tracker_credentials',
-  map {
-    {
-     tracker_id      => $_ == 3 ? 2 : 1,
-     credential_type => 'passkey',
-     secret_ref      => "vault-$_",
-     discovered_on   => 1}
-  } 1 .. 3 );
+for my $id ( 1 .. 3 ) {
+  HBClient::Credentials->store( $db, $id == 3 ? 2 : 1,
+                                'passkey', "synthetic-$id", 1 );
+}
 my %endpoint = (
                  scheme        => 'https',
                  port          => 443,
@@ -92,15 +87,15 @@ is scalar @$keys, 3,
     'one keeper serves two trackers and one tracker serves two identities';
 
 sub effective( $id ) {
-  return HBClient::Credentials->effective_reference( $db, $id );
+  return HBClient::Credentials->effective_value( $db, $id );
 }
 is effective( 1 ), undef, 'no credential inferred';
 $db->update(
              table => 'trackers',
              where => {tracker_id            => 1},
              set   => {default_credential_id => 1} );
-is effective( 1 ), 'vault-1', 'default inherited';
-is effective( 2 ), undef,     'other tracker independent';
+is effective( 1 ), 'synthetic-1', 'default inherited';
+is effective( 2 ), undef,         'other tracker independent';
 $db->update(
              table => 'torrent_trackers',
              where => {relationship_id => 3},
@@ -109,13 +104,13 @@ $db->update(
              table => 'trackers',
              where => {tracker_id            => 1},
              set   => {default_credential_id => 2} );
-is effective( 1 ), 'vault-2', 'new default applies';
-is effective( 3 ), 'vault-1', 'explicit override survives rotation';
+is effective( 1 ), 'synthetic-2', 'new default applies';
+is effective( 3 ), 'synthetic-1', 'explicit override survives rotation';
 $db->update(
              table => 'torrent_trackers',
              where => {relationship_id => 3},
              set   => {credential_id   => undef} );
-is effective( 3 ), 'vault-2', 'clearing override restores inheritance';
+is effective( 3 ), 'synthetic-2', 'clearing override restores inheritance';
 reject( 'foreign default',
         'UPDATE trackers SET default_credential_id=3 WHERE tracker_id=1' );
 reject( 'foreign override',
@@ -130,8 +125,8 @@ reject(
 );
 reject( 'bad port',     'UPDATE tracker_endpoints SET port=65536' );
 reject( 'bad protocol', "UPDATE tracker_endpoints SET scheme='ftp'" );
-reject( 'blank credential reference',
-        "UPDATE tracker_credentials SET secret_ref=' '" );
+reject( 'blank credential value',
+        "UPDATE tracker_credentials SET credential_value=' '" );
 reject( 'duplicate membership',
      'INSERT INTO torrent_trackers(ih,tracker_id,discovered_on) VALUES (?,1,1)',
      $ih );
@@ -170,6 +165,6 @@ is_deeply $dbh->selectall_arrayref( 'PRAGMA foreign_key_check' ), [],
     'no orphans';
 $db->close;
 $db->initialize;
-is effective( 1 ), 'vault-2', 'selection persists';
+is effective( 1 ), 'synthetic-2', 'selection persists';
 $db->close;
 done_testing;

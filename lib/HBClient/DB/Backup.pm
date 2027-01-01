@@ -195,6 +195,10 @@ sub _backup_snapshot ( $self, $clock = undef ) {
   if ( -l $directory || ( !-d $directory && !mkdir( $directory, 0700 ) ) ) {
     die $errors->failure( 'backup_failed', "Backup directory: $!" );
   }
+  if ( ( ( stat $directory )[2] & 0777 ) != 0700 && !chmod( 0700, $directory ) )
+  {
+    die $errors->failure( 'backup_failed', "Cannot secure backup directory\n" );
+  }
   my $lock;
   unless (
            sysopen( $lock, "$directory/.rotation.lock",

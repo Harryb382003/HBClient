@@ -18,14 +18,13 @@ my %tables = (
         update => 1,
   },
   tracker_credentials => {
-    key         => [qw(credential_id)],
-    generated   => 'credential_id',
-    numeric_key => {credential_id => 1},
-    immutable   => [qw(tracker_id discovered_on)],
-    fields      => [
-      qw(credential_id tracker_id credential_type secret_ref discovered_on last_seen)
-    ],
-    update => 1,
+        key         => [qw(credential_id)],
+        generated   => 'credential_id',
+        numeric_key => {credential_id => 1},
+        immutable   => [qw(tracker_id credential_type discovered_on)],
+        fields      => [
+          qw(credential_id tracker_id credential_type discovered_on last_seen)],
+        update => 1,
   },
   tracker_endpoints => {
     key         => [qw(endpoint_id)],
@@ -99,6 +98,9 @@ sub insert ( $self, %args ) {
   return $self->_sql_write(
     sub {
       my ( $table, $definition ) = _sql_table( \%args, qw(records) );
+      if ( $table eq 'tracker_credentials' ) {
+        die "Use HBClient::Credentials to store credentials\n";
+      }
       my $records = $args{records};
       unless ( ref $records eq 'ARRAY' && @$records ) {
         die "Expected a nonempty records array\n";
@@ -266,6 +268,24 @@ sub update ( $self, %args ) {
     } );
 }
 
+# Keep plaintext outside the generic SQL interface and verification reports.
+sub _effective_credential ( $self, $relationship_id ) {
+  return $self->{errors}->guard(
+    'credential lookup',
+    sub {
+      unless ( $self->{dbh} ) { die "Database closed\n"; }
+      my ( $value ) = $self->{dbh}->selectrow_array(
+        q{
+    SELECT c.credential_value FROM torrent_trackers r
+    JOIN trackers t USING(tracker_id)
+    JOIN tracker_credentials c ON c.tracker_id=r.tracker_id
+      AND c.credential_id=coalesce(r.credential_id,t.default_credential_id)
+    WHERE r.relationship_id=?
+  }, undef, $relationship_id );
+      return $value;
+    } );
+}
+
 sub _sql_execute ( $statement, $definition, $fields, $values ) {
   for my $index ( 0 .. $#$fields ) {
     my $value = $values->[$index];
@@ -325,5 +345,44 @@ sub _sql_write ( $self, $work ) {
       $self->transaction( sub { return {ok => 1, value => $work->()}; },
                           operations => 1 );
   return $result->{value};
+}
+
+sub _write_credential ( $self, $tracker_id, $value, $options ) {
+  return $self->_sql_write(
+    sub {
+      unless (    defined $value
+               && !ref $value
+               && $value =~ /\S/
+               && $value !~ /[\x00-\x1f\x7f]/ )
+      {
+        die "Invalid tracker credential\n";
+      }
+
+      # Bound data and driver diagnostics must not escape into transaction logs.
+      my $id = eval {
+        my $dbh = $self->{dbh};
+        local $dbh->{ShowErrorStatement} = 0;
+        local $dbh->{PrintError}         = 0;
+        local $dbh->{PrintWarn}          = 0;
+        my $statement;
+        if ( exists $options->{credential_id} ) {
+          $statement = $dbh->prepare(
+            q{UPDATE tracker_credentials SET credential_value=?,legacy_ref=NULL
+        WHERE tracker_id=? AND credential_id=? RETURNING credential_id} );
+          $statement->execute( $value, $tracker_id, $options->{credential_id} );
+        } else {
+          $statement = $dbh->prepare(
+q{INSERT INTO tracker_credentials(tracker_id,credential_type,credential_value,discovered_on)
+        VALUES (?,?,?,?) RETURNING credential_id} );
+          $statement->execute( $tracker_id, $options->{credential_type},
+                               $value,      $options->{discovered_on} );
+        }
+        my ( $saved ) = $statement->fetchrow_array;
+        $statement->finish;
+        $saved;
+      };
+      unless ( defined $id ) { die "Tracker credential write failed\n"; }
+      return $id;
+    } );
 }
 1;

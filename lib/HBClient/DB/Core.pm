@@ -231,6 +231,18 @@ sub initialize ( $self, %options ) {
                              "Database missing; explicit creation required\n" );
       }
 
+      # Existing writable profiles may predate plaintext credential storage.
+      if ( !$fresh && !$read_only && ( ( stat $path )[2] & 0777 ) != 0600 ) {
+        my $file;
+        unless (    sysopen( $file, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK )
+                 && -f $file
+                 && ( stat $file )[3] == 1
+                 && chmod( 0600, $file ) )
+        {
+          die $self->{errors}->failure( 'database_unsafe',
+                                       "Cannot secure database permissions\n" );
+        }
+      }
       my $checksum = "$path.sha256";
       my $expected;
       unless ( $read_only ) {

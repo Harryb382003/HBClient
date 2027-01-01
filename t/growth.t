@@ -22,9 +22,11 @@ copy( 'share/migrations/0005_backup_retention.sql',  $migrations ) or die $!;
 copy( "share/migrations/0006_torrents.sql",          $migrations ) or die $!;
 copy( 'share/migrations/0007_occurrence_source.sql', $migrations ) or die $!;
 copy( 'share/migrations/0008_occurrence_stat.sql',   $migrations ) or die $!;
-copy( 'share/migrations/0010_trackers.sql',          $migrations ) or die $!;
-copy( 'share/migrations/0009_volumes.sql',           $migrations ) or die $!;
-open my $sql, '>', "$migrations/0011_growth.sql" or die $!;
+copy( 'share/migrations/0011_plaintext_credentials.sql', $migrations )
+    or die $!;
+copy( 'share/migrations/0010_trackers.sql', $migrations ) or die $!;
+copy( 'share/migrations/0009_volumes.sql',  $migrations ) or die $!;
+open my $sql, '>', "$migrations/0012_growth.sql" or die $!;
 print $sql 'CREATE TABLE expanded AS SELECT zeroblob(1048576) AS data;';
 close $sql;
 
@@ -82,7 +84,7 @@ for my $case (
       $retry  = 1;
       $status = $db->initialize;
     }
-    is $status->{schema_version}, 11, 'upgrade committed';
+    is $status->{schema_version}, 12, 'upgrade committed';
     is
         scalar $db->{dbh}
         ->selectrow_array( 'SELECT length(data) FROM expanded' ), 1048576,
@@ -112,7 +114,7 @@ subtest 'restoring an older schema' => sub {
   my $updated = $restore->initialize( restore => $snapshot );
   is $updated->{database_id}, $status->{database_id},
       'restored original database';
-  is $updated->{schema_version}, 11,
+  is $updated->{schema_version}, 12,
       'staged upgrade succeeds after space returns';
   ok !-e "$target/backups", 'no redundant copy during restore';
   $restore->close;

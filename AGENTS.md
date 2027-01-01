@@ -1,5 +1,9 @@
 # HBClient conventions
 
+**Aim for the beach, not the weeds.**
+
+Build a practical standalone BitTorrent client with strong recovery capabilities. Favor readable code and simple solutions to demonstrated problems. Let generic diagnostics capture uncommon cases and put peripheral improvements in TODO.md so the core client keeps moving forward.
+
 - Use Perlbrew Perl exclusively, including for tests and tools. Never use system Perl. Use Perl 5.40 signatures and common::sense.
 - Before saving Perl changes, run the user's Perlbrew perltidy with ~/.perltidyrc on every changed Perl file, including tests. Review the result and run tests after formatting.
 - Optimize for following an operation from beginning to end. Normally keep single-caller logic inline. Extract substantial repeated logic shared by multiple callers. Leave a few straightforward lines inline. Apply the same restraint to module boundaries.
@@ -93,5 +97,11 @@
 - A logical tracker survives changes of domain and protocol. Confirm ownership before linking a new endpoint. Leave tracker_id NULL meanwhile and report unknown_tracker_endpoint through generic diagnostics once per newly acquired endpoint. Defer unanswered association decisions, including in headless mode.
 - Preserve announce and announce-list positions per hbid. Use (0,0) for announce and positive, one-based tiers and positions for announce-list. An endpoint template contains no secrets. Keep acquisition evidence separate from operational credential choice.
 - torrent_trackers.keeper_hbid is the sole keeper designation. A single occurrence can serve several logical trackers when its announces support each. Require the same ih and evidence for that tracker. A migrated keeper lacking tracker evidence stays PENDING with no tracker or credentials until reconciled. Never invent a tracker.
-- Keep credential metadata and opaque secret references in tracker_credentials. HBClient::Credentials owns credential selection outside SQL. A NULL relationship credential inherits the logical tracker default. Only a same-tracker override is valid. Preserve conflicting acquisition evidence securely and report tracker_credential_conflict without secret values. Never automatically replace a default or treat inheritance as permission to contact an endpoint.
+- Store plaintext credential_value in tracker_credentials. HBClient::Credentials is the exclusive application interface for storing, replacing and retrieving credentials. Keep credential values out of generic SQL projections and verification datasets. Preserve unresolved legacy references without ever treating them as passkeys. A NULL relationship credential inherits the logical tracker default. Only a same-tracker override is valid. Preserve conflicting acquisition evidence securely and report tracker_credential_conflict without secret values. Never automatically replace a default or treat inheritance as permission to contact an endpoint.
 - UNREGISTERED applies only to the ih and tracker pair. Unknown, quarantined and retired endpoints cannot authorize participation. Never log credentials or raw authenticated URLs.
+
+## Privacy and diagnostic exports
+
+- Treat the live SQLite database, backups and .torrent keepers as sensitive plaintext. Use 0600 for database and backup files and 0700 for dedicated private directories. Do not change permissions on a shared installation or project root. Mask credentials in the GUI by default.
+- Bind secrets as SQL parameters. Exclude values, raw URLs, requests, bind parameters and database rows from logs, exceptions, diagnostic context, DEV reports and stderr. Use fixed messages and safe identifiers. Test with synthetic secrets, including failed writes and rotated logs.
+- Never require production databases, backups, credentials or original torrent files for routine bug reports. Build diagnostic exports from an allowlist of safe fields. Use synthetic reproductions for database problems.

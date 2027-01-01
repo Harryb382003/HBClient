@@ -102,3 +102,7 @@
 - [ ] Immediately suspend trackerless participation, independent of diagnosis. Preserve the torrent, payload locks and recovery eligibility. Test that matching another copy triggers review without automatically enabling participation or importing credentials.
 - [ ] Prioritize credential protection. Seed the shared lost-domain registry with user-confirmed `empornium.is` and its subdomains. Check parsed hostnames before announces, scrapes, navigation, image fetching and each redirect. Test case differences, trailing dots, deceptive suffixes and unrelated hosts. Never log passkeys.
 - [ ] Use the same registry in the Metadata tab. Show blocked originals as inactive text with a warning. Offer a separately confirmed corrected link on user action. Require independent authorization for credential-bearing replacements. Verify that a lost comment URL leaves a healthy tracker relationship active.
+
+## Diagnostic export
+
+- [ ] Build an opt-in diagnostic export with a preview. Include application revision, OS, Perl and dependency versions, schema version, integrity results, aggregate counts, selected safe configuration settings and relevant sanitized error codes. Construct the export from explicitly permitted fields. Exclude raw logs, credentials, tracker URLs, torrent names, user paths, host and volume identifiers, databases, backups and original torrents. Test with planted secrets and identifying strings, including nested diagnostics. Offer synthetic reproductions for database issues.

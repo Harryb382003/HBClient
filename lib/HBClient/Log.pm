@@ -26,11 +26,19 @@ sub new ( $class, %options ) {
 sub clean ( $text ) {
   return undef unless defined $text;
   return '[omitted]' if ref $text;
+
+  # Suppress the whole diagnostic for structured credential assignments,
+  # including multi-line dumps, rather than guessing where the value ends.
+  if ( $text =~
+       /\b(?:credential_value|legacy_ref|secret_ref)\b["']?\s*(?:[:=]|\s)/i )
+  {
+    return '[credential details redacted]';
+  }
   $text =~ s{(?:https?|udp|ftp|wss?|magnet):[^\s"'<>]+}{[URL redacted]}gi;
   $text =~ s{\b(?:basic|bearer)\s+\S+}{[redacted]}gi;
   $text =~
-s{\b(?:authorization|proxy-authorization|set-cookie|cookie|username|(?:api|access|refresh)[_-]?(?:token|key)|token|pass(?:word|wd|key)?|secret|sid|credentials?|request[_ ]body|response[_ ]body)\b["']?\s*(?:[:=]|\s)\s*[^\r\n]*}{[redacted]}gi;
-  $text =~ s{\b[0-9a-f]{32}\b(?=/announce\b)}{[redacted]}gi;
+s{\b(?:authorization|proxy-authorization|set-cookie|cookie|username|(?:api|access|refresh)[_-]?(?:token|key)|token|pass(?:word|wd|key)?|secret(?:_ref)?|legacy_ref|sid|credentials?(?:_value)?|request[_ ]body|response[_ ]body)\b["']?\s*(?:[:=]|\s)\s*[^\r\n]*}{[redacted]}gi;
+  $text =~ s{\b[0-9a-z]{32}\b(?=/announce\b)}{[redacted]}gi;
   $text =~ s/[[:cntrl:]]+/ /g;
   return substr( $text, 0, 4096 );
 }
@@ -109,6 +117,7 @@ sub write_record ( $self, $destination, $record, %options ) {
   my $file    = "$self->{root}/$destination";
   my $written = eval {
     my $entry = $options{prepare} ? $options{prepare}->( $record ) : {%$record};
+    $entry = _sanitize( $entry );
     $entry->{event_id} = $id;
     $entry->{timestamp} //= time;
     my $dir = dirname( $file );
@@ -163,5 +172,29 @@ sub write_record ( $self, $destination, $record, %options ) {
     $summary->{reported}    = $summary->{count};
   }
   return 1;
+}
+
+# Apply the same boundary to nested DEV and handler-provided fields.
+sub _sanitize ( $node ) {
+  if ( ref $node eq 'HASH' ) {
+    my %safe;
+    for my $key ( keys %$node ) {
+      if ( $key =~
+/\A(?:credentials?|credential_value|legacy_ref|secret(?:_ref)?|passkey|password|token|authorization|cookie|url|announce|announce-list)\z/i
+          )
+      {
+        next;
+      }
+      $safe{$key} = _sanitize( $node->{$key} );
+    }
+    return \%safe;
+  }
+  if ( ref $node eq 'ARRAY' ) {
+    return [ map { _sanitize( $_ ) } @$node ];
+  }
+  unless ( defined $node ) { return undef; }
+  my $safe = clean( $node );
+  if ( ref $node || $safe ne $node ) { return $safe; }
+  return $node;
 }
 1;
