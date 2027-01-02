@@ -267,3 +267,15 @@ Run `perl -Ilib DEV/bin/precull-local "$HOME" /Volumes/*` with Perlbrew Perl. Th
 Pass the discovery result to `HBClient::Injector::Local->compare` on an injector instance. It checks the volume UUID and relative path, then inode, size, mtime and ctime. Stable fingerprints reuse stored identities. Changed and new files are read once, checked for changes and grouped by whole-file MD5 and ih. The first shallow decode of an unfamiliar MD5 for an already observed ih produces a `known_ih_unrecognized_md5` notice. Counts include identities observed earlier in the same pass. They cannot distinguish old discarded metadata from a genuinely new variant.
 
 Call `retain` with that comparison to persist identified readonly occurrences in verified batches. Each protected path keeps its own hbid. Unchanged occurrences require no writes. A changed ih at an existing path is deferred for reconciliation. Writable candidates remain available for later keeper selection. Shallow identification does not validate a payload manifest or authorize filesystem cleanup.
+
+### Tracker imghost preferences
+
+On macOS, use Perlbrew Perl from the repository root with an existing, populated profile directory. The picker opens the profile as its writer, including normal startup migrations.
+
+```sh
+perl DEV/bin/imghost-picker "/path/to/profile"
+```
+
+Select the tracker, then an available imghost or **New…**. Enter only the hostname and confirm with **Save**. The previous preferred host becomes an alternative in the same transaction. Cancel leaves preferences unchanged. A new association does not verify availability, authorize a network request, edit a torrent or change a replacement rule.
+
+Schema 19 separates tracker-specific roles from global domain safety. Local acquisition establishes the reviewed Empornium associations and exact metadata rules when it recognizes the tracker owner. Rejected associations and disabled rules survive subsequent scans. A blocked host retains its recorded role but is unavailable in the picker.

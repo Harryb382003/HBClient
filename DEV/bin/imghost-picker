@@ -1,0 +1,80 @@
+use v5.40;
+use common::sense;
+
+use FindBin  qw($Bin);
+use JSON::PP qw(encode_json decode_json);
+use lib "$Bin/../../lib";
+
+use HBClient::DB::Core;
+use HBClient::Imghosts;
+
+unless ( @ARGV == 1 && -f "$ARGV[0]/hbclient.db" ) {
+  die "Usage: imghost-picker PROFILE_DIRECTORY\n";
+}
+my $db = HBClient::DB::Core->new( root => $ARGV[0] );
+$db->initialize;
+my $hosts = HBClient::Imghosts->new( $db );
+my $trackers =
+    $db->select( table => 'trackers', fields => [qw(tracker_id name)] );
+unless ( @$trackers ) { $db->close; die "No trackers in profile\n"; }
+my @menu;
+for my $tracker ( sort { $a->{name} cmp $b->{name} } @$trackers ) {
+  my $links     = $hosts->choices( $tracker->{tracker_id} );
+  my @available = grep {
+    !$_->{blocked} && $_->{role} =~ /\A(?:PREFERRED|ALTERNATIVE|PENDING)\z/
+  } @$links;
+  push @menu,
+      {
+       name       => $tracker->{name},
+       tracker_id => $tracker->{tracker_id},
+       hosts      => \@available};
+}
+
+# Pass display data as JSON, never interpolated into executable AppleScript.
+my $dialog = <<'JXA';
+ObjC.import('AppKit')
+function run(argv) {
+  const menu = JSON.parse(argv[0])
+  const app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  app.activateIgnoringOtherApps(true)
+  function ask(title, view, action) {
+    const alert = $.NSAlert.alloc.init
+    alert.messageText = title
+    alert.informativeText = 'This changes the preferred image host only. Existing links and announces stay unchanged.'
+    alert.accessoryView = view
+    alert.addButtonWithTitle(action)
+    alert.addButtonWithTitle('Cancel')
+    return Number(alert.runModal) === 1000
+  }
+  const box = $.NSMakeRect(0, 0, 360, 26)
+  const tracker = $.NSPopUpButton.alloc.initWithFramePullsDown(box, false)
+  menu.forEach(t => tracker.addItemWithTitle(t.name + ' (#' + t.tracker_id + ')'))
+  if (!ask('Change tracker settings', tracker, 'Next')) return 'null'
+  const index = Number(tracker.indexOfSelectedItem)
+  const row = menu[index]
+  const picker = $.NSPopUpButton.alloc.initWithFramePullsDown(box, false)
+  row.hosts.forEach(h => picker.addItemWithTitle(h.imghost + ' (' + h.role + ')'))
+  picker.addItemWithTitle('New…')
+  const preferred = row.hosts.findIndex(h => h.role === 'PREFERRED')
+  if (preferred >= 0) picker.selectItemAtIndex(preferred)
+  if (!ask(row.name + ' — Preferred imghost', picker, 'Next')) return 'null'
+  const selected = row.hosts[picker.indexOfSelectedItem]
+  const input = $.NSTextField.alloc.initWithFrame(box)
+  input.placeholderString = 'images.example.org'
+  if (selected) { input.stringValue = selected.imghost; input.editable = false }
+  if (!ask(row.name + ' — Confirm imghost', input, 'Save')) return 'null'
+  return JSON.stringify({index:index,hostname:ObjC.unwrap(input.stringValue)})
+}
+JXA
+open my $reply, '-|', '/usr/bin/osascript', '-l', 'JavaScript', '-e', $dialog,
+    encode_json( \@menu )
+    or die "Cannot open imghost picker\n";
+my $json = <$reply>;
+close $reply or die "Picker failed\n";
+my $choice = decode_json( $json );
+if ( $choice ) {
+  $hosts->prefer( $menu[ $choice->{index} ]{tracker_id}, $choice->{hostname} );
+  say "Preferred imghost saved.";
+}
+$db->close;

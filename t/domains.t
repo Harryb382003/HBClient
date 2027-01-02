@@ -13,7 +13,7 @@ local $ENV{HOME} = tempdir( CLEANUP => 1 );
 my $root = tempdir( CLEANUP => 1 );
 my $old  = tempdir( CLEANUP => 1 );
 for my $path ( glob 'share/migrations/*.sql' ) {
-  if ( $path =~ /001[5678]_/ ) { next; }
+  if ( $path =~ /001[5-9]_/ ) { next; }
   copy( $path, $old ) or die $!;
 }
 my $previous = HBClient::DB::Core->new( root => $root, migrations => $old );
@@ -34,7 +34,7 @@ $previous->transaction(
   } );
 $previous->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 18, 'upgrade populated v14';
+is $db->initialize->{schema_version}, 19, 'upgrade populated v14';
 my $h      = $db->{dbh};
 my $insert = sub ( $table, $row ) {
   return $db->insert( table => $table, records => [$row] )->[0];

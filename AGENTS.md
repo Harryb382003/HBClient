@@ -108,6 +108,10 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 - Automate deterministic decisions within authorized scope. For ambiguous cases, show the evidence, likely alternatives and impact. Leave the choice with the user, persist progress and allow review to resume later. Pending decisions are normal work. Continue unrelated processing without reporting a user deferral as an error.
 - Reuse explicit decisions within their original scope. Learn from accepted and rejected suggestions to rank similar future choices and avoid repeated prompts. Explain why a suggestion appears. Similarity alone never authorizes a merge, edit, deletion or global rule. Let users inspect, revise and forget learned preferences. Honor explicit exceptions and never treat skipping or deferring as approval.
 
+## Image host naming
+
+- Use `imghost` for an image host's hostname and `imghost_id` for the foreign key referencing `domains.domain_id`. In Perl use `$imghost` and `$imghost_id`. Name the tracker association table `tracker_imghosts`. Keep the hostname in `domains.hostname` and use `domain_id` for general domain references.
+
 ## Domain correction authority
 
 - Record where a correction originated in `source_context` and what it applies to in `context`. Authority flows down from the tracker. A confirmed tracker domain migration authorizes corresponding automatic metadata corrections within that torrent and logical tracker (`relationship_id`). Preserve subdomain labels and all other URL components. An individual hostname edit alone does not establish a parent-domain migration.

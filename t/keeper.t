@@ -345,7 +345,7 @@ is $dbh->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
     'SX.torrent', 'current original wins';
 is $dbh->selectrow_array(
 "SELECT count(*) FROM domain_replacements WHERE scope='TRACKER' AND context='METADATA' AND status='CONFIRMED' AND last_applied IS NULL"
-), 2, 'seed once without applying';
+), 4, 'seed website and imghost rules once without applying';
 my $resolver = HBClient::Torrent::Domains->new( $db );
 is $resolver->resolve(
                        'www.empornium.me',

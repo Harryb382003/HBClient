@@ -16,7 +16,7 @@ local $ENV{HOME} = tempdir( CLEANUP => 1 );
 my $root = tempdir( CLEANUP => 1 );
 my $old  = tempdir( CLEANUP => 1 );
 for my $file ( glob 'share/migrations/*.sql' ) {
-  unless ( $file =~ /001[78]_/ ) { copy( $file, $old ) or die $!; }
+  unless ( $file =~ /001[7-9]_/ ) { copy( $file, $old ) or die $!; }
 }
 my $legacy = HBClient::DB::Core->new( root => $root, migrations => $old );
 $legacy->db_create;
@@ -36,7 +36,7 @@ $v17->initialize;
 $v17->{dbh}->do( 'UPDATE torrent_occurrences SET tag_inspected_on=123' );
 $v17->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 18, 'upgrade populated version 17';
+is $db->initialize->{schema_version}, 19, 'upgrade populated version 17';
 my $h = $db->{dbh};
 is $h->selectrow_array( 'SELECT tag_inspected_on FROM torrent_occurrences' ),
     undef, 'legacy tag state unknown';

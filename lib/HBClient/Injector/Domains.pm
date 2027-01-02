@@ -118,12 +118,15 @@ sub _seed_metadata_rules ( $class, $db ) {
                              fields => ['name'],
                              where  => {tracker_id => $owner} );
   unless ( $tracker->[0]{name} eq 'Empornium' ) { return; }
-  my @sources = qw(empornium.is empornium.me);
-  my $target  = 'empornium.sx';
+  my $website   = 'empornium.sx';
+  my $preferred = 'hamsterimg.net';
+  my @legacy    = qw(hamster.is jerking.empornium.ph);
+  my @sites     = qw(empornium.is empornium.me);
   my $rows = $db->select(
-                          table  => 'domains',
-                          fields => [qw(domain_id hostname)],
-                          where  => {hostname => [ @sources, $target ]} );
+                table  => 'domains',
+                fields => [qw(domain_id hostname)],
+                where => {hostname => [ $website, @sites, $preferred, @legacy ]}
+  );
   my %ids = map { lc( $_->{hostname} ) => $_->{domain_id} } @$rows;
   my $rules = $db->select(
                            table  => 'domain_replacements',
@@ -131,19 +134,66 @@ sub _seed_metadata_rules ( $class, $db ) {
                            where  => {tracker_id => $owner} );
   my %decided = map { $_->{source_domain_id} => 1 }
       grep { $_->{context} eq 'METADATA' } @$rules;
-  my @pending = grep { !defined $ids{$_} || !$decided{$ids{$_}} } @sources;
-  unless ( @pending )                                               { return; }
-  if ( HBClient::Torrent::Domains->new( $db )->blocked( $target ) ) { return; }
+  my $hosts = $db->select(
+                           table  => 'tracker_imghosts',
+                           fields => [qw(imghost_id role)],
+                           where  => {tracker_id => $owner} );
+  my %roles  = map  { $_->{imghost_id} => $_->{role} } @$hosts;
+  my $chosen = grep { $_->{role} eq 'PREFERRED' } @$hosts;
+  my %missing;
+
+  # Preserve explicit decisions even if a preferred host later becomes unsafe.
+  for my $host ( $preferred, @legacy ) {
+    if ( exists $roles{$ids{$host}} ) { next; }
+    my $role = 'HISTORICAL';
+    if ( $host eq $preferred ) {
+      $role = $chosen ? 'ALTERNATIVE' : 'PREFERRED';
+    }
+    $missing{$host} = $role;
+    $roles{$ids{$host}} = $role;
+  }
+  my @pending;
+  my $blocks = HBClient::Torrent::Domains->new( $db, blocks_only => 1 );
+  unless ( $blocks->blocked( $website ) ) {
+    for my $host ( @sites ) {
+      unless ( defined $ids{$host} && $decided{$ids{$host}} ) {
+        push @pending, [ $host, $website, 'ANNOUNCE', 1 ];
+      }
+    }
+  }
+  if (   !$blocks->blocked( $preferred )
+       && $roles{$ids{$preferred}} eq 'PREFERRED' )
+  {
+    for my $host ( @legacy ) {
+      if ( $roles{$ids{$host}} eq 'HISTORICAL' && !$decided{$ids{$host}} ) {
+        push @pending, [ $host, $preferred, 'METADATA', 0 ];
+      }
+    }
+  }
+  unless ( @pending || keys %missing ) { return; }
   $db->transaction(
     sub {
       my $now = time;
-      for my $host ( @pending, $target ) {
-        $ids{$host} //= $db->insert(
+      for my $host ( sort keys %missing ) {
+        $db->insert(
+                     table   => 'tracker_imghosts',
+                     records => [
+                                  {
+                                   tracker_id    => $owner,
+                                   imghost_id    => $ids{$host},
+                                   role          => $missing{$host},
+                                   discovered_on => $now,
+                                   confirmed_on  => $now}
+                     ] );
+      }
+      for my $rule ( @pending ) {
+        my ( $source, $target, $origin, $subdomains ) = @$rule;
+        for my $host ( $source, $target ) {
+          $ids{$host} //= $db->insert(
                        table   => 'domains',
                        records => [ {hostname => $host, discovered_on => $now} ]
-        )->[0]{domain_id};
-      }
-      for my $source ( @pending ) {
+          )->[0]{domain_id};
+        }
         $db->insert(
                      table   => 'domain_replacements',
                      records => [
@@ -152,9 +202,9 @@ sub _seed_metadata_rules ( $class, $db ) {
                                    target_domain_id   => $ids{$target},
                                    scope              => 'TRACKER',
                                    tracker_id         => $owner,
-                                   source_context     => 'ANNOUNCE',
+                                   source_context     => $origin,
                                    context            => 'METADATA',
-                                   include_subdomains => 1,
+                                   include_subdomains => $subdomains,
                                    status             => 'CONFIRMED',
                                    discovered_on      => $now,
                                    confirmed_on       => $now}

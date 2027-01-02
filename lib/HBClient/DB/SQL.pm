@@ -52,6 +52,14 @@ my %tables = (
     ],
     update => 1,
   },
+  tracker_imghosts => {
+       key         => [qw(tracker_id imghost_id)],
+       numeric_key => {tracker_id => 1, imghost_id => 1},
+       immutable   => [qw(discovered_on)],
+       fields      => [
+         qw(tracker_id imghost_id role discovered_on confirmed_on modified_on)],
+       update => 1,
+  },
   trackers => {
     key         => [qw(tracker_id)],
     generated   => 'tracker_id',
