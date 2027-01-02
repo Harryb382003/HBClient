@@ -201,7 +201,7 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
 
       # Only unresolved descriptive conflicts need C3a. Compare a temporary
       # projection and retain only originals already carrying the final URL.
-      my $corrected = 0;
+      my $corrected = '';
       unless ( keys %descriptive || keys %$complete ) {
         my $projection =
             _comment_projection( $domains, $relationship, $result->{decoded},
@@ -238,7 +238,48 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
                   : 'comment_reconstruction';
               next;
             }
-            $corrected = 1;
+            $corrected = 'C3a';
+          }
+        }
+
+        # C3b must find one original carrying both correct comments and images.
+        unless ( keys %descriptive || $projection->{ambiguous} ) {
+          my $images = _image_projection( $domains, $relationship,
+                      $projection->{records} // $result->{decoded}, \%digests );
+          if ( $images->{ambiguous} ) {
+            $db->{errors}->report(
+                                 condition  => 'ambiguous_domain_replacement',
+                                 severity   => 'NOTICE',
+                                 scope      => 'TORRENT',
+                                 ih         => $ih,
+                                 tracker_id => $owner,
+                                 field      => $images->{ambiguous},
+                                 operation  => 'keeper selection',
+                                 message => 'Ambiguous image domain replacement'
+            );
+          }
+          if ( $images->{records} ) {
+            $complete =
+                _complete_variants( $images->{records}, $ih, \%digests,
+                                    \%descriptive );
+            if ( keys %descriptive ) {
+              for my $md5 ( keys %descriptive ) {
+                if (
+                     $images->{changed}{$md5}
+                     || ( $projection->{records}
+                          && !$projection->{original}{$md5} ) )
+                {
+                  delete $complete->{$md5};
+                  delete $descriptive{$md5};
+                }
+              }
+              unless ( keys %descriptive ) {
+                $plan->{pass}   = 'C';
+                $plan->{reason} = 'image_reconstruction';
+                next;
+              }
+              $corrected = 'C3b';
+            }
           }
         }
       }
@@ -290,8 +331,8 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
       }
       if ( $corrected ) {
         $plan->{coverage_pass} = $plan->{pass};
-        ++$counts{'C3a_' . $plan->{pass}};
-        $plan->{pass} = 'C3a';
+        ++$counts{$corrected . '_' . $plan->{pass}};
+        $plan->{pass} = $corrected;
       }
       $plan->{complete_variants} = scalar keys %$complete;
       my $choices = $plan->{provisional} ? \%descriptive : $complete;
@@ -423,4 +464,54 @@ sub _complete_variants ( $decoded, $ih, $digests, $descriptive = {} ) {
   }
   return {map { $_ => 1 } grep { $sizes{$_} == $required } keys %sizes};
 }
+
+# Work on copies. Consume each URL as a unit so a URL embedded in its
+# query cannot be mistaken for an independent image. Keep markup verbatim.
+sub _image_projection ( $domains, $relationship, $decoded, $digests ) {
+  my ( %records, %changed, %cache );
+  for my $md5 ( keys %$digests ) {
+    my $record = $decoded->{$md5};
+    my %outer  = %{$record->{outer}};
+    $records{$md5} = {%$record, outer => \%outer};
+    my @fields = ( \%outer );
+    if ( ref $outer{metadata} eq 'HASH' ) {
+      $outer{metadata} = {%{$outer{metadata}}};
+      push @fields, $outer{metadata};
+    }
+    for my $fields ( @fields ) {
+      for my $field ( 'cover url', 'description' ) {
+        my $text = $fields->{$field};
+        unless ( defined $text && !ref $text ) { next; }
+        my $offset = 0;
+        my $copy   = '';
+        while ( $text =~
+m{(?:\A|[\s=>\]"'])(https?://)([a-z0-9.-]+)(?::[0-9]{1,5})?/[^\s\[\]"'<>]*}iag
+            )
+        {
+          my ( $host, $start, $end ) = ( $2, $-[2], $+[2] );
+          my $resolution = $cache{$field}{$host} //=
+              $domains->resolve(
+               $host,
+               context => $field eq 'description' ? 'DESCRIPTION' : 'COVER_URL',
+               tracker_id      => $relationship->{tracker_id},
+               relationship_id => $relationship->{relationship_id} );
+          if ( $resolution->{disposition} eq 'AMBIGUOUS' ) {
+            return {ambiguous => $field};
+          }
+          unless ( $resolution->{disposition} eq 'RESOLVED' ) { next; }
+          $copy .= substr( $text, $offset, $start - $offset )
+              . $resolution->{replacement};
+          $offset = $end;
+        }
+        if ( $offset ) {
+          $fields->{$field} = $copy . substr( $text, $offset );
+          $changed{$md5} = 1;
+        }
+      }
+    }
+  }
+  unless ( keys %changed ) { return {}; }
+  return {records => \%records, changed => \%changed};
+}
+
 1;

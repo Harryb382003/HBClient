@@ -311,7 +311,7 @@ is_deeply $updated,
 
 # Independently recognized owner, two historical domains and one current copy.
 my $address = 'https://tracker.empornium.sx/announce';
-my $emp     = sub ( $label, $domain, $number, $extra = '' ) {
+my $emp     = sub ( $label, $domain, $number, $extra = '', $metadata = '' ) {
   my $comment = "https://www.empornium.$domain/torrents.php?id=$number";
   $add->(
           $label,
@@ -322,7 +322,8 @@ my $emp     = sub ( $label, $domain, $number, $extra = '' ) {
               . length( $comment )
               . ":$comment"
               . $extra
-              . '4:infod4:name1:pee' );
+              . '4:infod4:name1:pe'
+              . $metadata . 'e' );
 };
 my $review = sub {
   $refresh->();
@@ -363,6 +364,61 @@ is $review->()->{pass}, 'C3a', 'complete corrected representation now exists';
 $dbh->do( "UPDATE domain_replacements SET status='DISABLED'" );
 is $review->()->{pass}, 'C', 'disabled rules stay disabled';
 $dbh->do( "UPDATE domain_replacements SET status='CONFIRMED'" );
+
+my $images = sub ( $host, $thumbnail = 'fapping.empornium.sx' ) {
+  my $cover       = "https://$host/full.jpg";
+  my $description = "[url=$cover][img]https://$thumbnail/thumb.jpg[/img][/url]";
+  return
+        '8:metadatad9:cover url'
+      . length( $cover )
+      . ":$cover"
+      . '11:description'
+      . length( $description )
+      . ":$description" . 'e';
+};
+$emp->( 'OLDIMG', 'me', 31, '5:extra1:x', $images->( 'hamster.is' ) );
+$emp->( 'NEWIMG', 'sx', 31, '',           $images->( 'hamsterimg.net' ) );
+is $review->()->{reason}, 'image_reconstruction',
+    'missing extra field still requires reconstruction';
+$emp->( 'FULLIMG', 'sx', 31, '5:extra1:x', $images->( 'hamsterimg.net' ) );
+my $image_plan = $review->();
+is $image_plan->{pass}, 'C3b', 'joint comment, cover and BBCode correction';
+is $dbh->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
+                          undef, $image_plan->{proposed_hbid} ),
+    'FULLIMG.torrent', 'only complete unchanged original';
+$dbh->do(
+"UPDATE domain_replacements SET status='DISABLED' WHERE source_context='METADATA'"
+);
+is $review->()->{pass}, 'C', 'preference alone cannot replace image links';
+$dbh->do( "UPDATE domain_replacements SET status='CONFIRMED'" );
+my $image_owner = $dbh->selectrow_array(
+                     "SELECT tracker_id FROM trackers WHERE name='Empornium'" );
+my $original = 'https://hamster.is:8443/a.jpg?x=1#p';
+my $example = {
+  outer => {
+    metadata => {
+      description =>
+"[img]${original}[/img] [url=https://fapping.empornium.sx/full]view[/url]"
+    }
+  }};
+my $comparison =
+    HBClient::Keeper::Selection::_image_projection(
+                                                   $resolver,
+                                                   {tracker_id => $image_owner},
+                                                   {sample     => $example},
+                                                   {sample     => 1} );
+is $comparison->{records}{sample}{outer}{metadata}{description},
+'[img]https://hamsterimg.net:8443/a.jpg?x=1#p[/img] [url=https://fapping.empornium.sx/full]view[/url]',
+    'only authorized hostname changes';
+is $example->{outer}{metadata}{description},
+    "[img]${original}[/img] [url=https://fapping.empornium.sx/full]view[/url]",
+    'original remains unchanged';
+$emp->( 'OTHERTHUMB', 'sx', 31, '',
+        $images->( 'hamsterimg.net', 'hamsterimg.net' ) );
+is $review->()->{pass}, 'C', 'different thumbnail host remains distinct';
+$dbh->do( "DELETE FROM torrent_occurrences WHERE path='OTHERTHUMB.torrent'" );
+delete $scan->{files}{"$root/OTHERTHUMB.torrent"};
+is $review->()->{pass}, 'C3b', 'isolated thumbnail conflict removed';
 $emp->( 'DIFFERENT', 'sx', 32 );
 is $review->()->{pass}, 'C', 'different ID remains unresolved';
 is $dbh->selectrow_array(
