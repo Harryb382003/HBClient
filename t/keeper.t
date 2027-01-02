@@ -10,6 +10,7 @@ use HBClient::DB::Core;
 use HBClient::Errors;
 use HBClient::Injector::Local;
 use HBClient::Keeper::Selection;
+use HBClient::Torrent::Domains;
 
 local $ENV{HOME} = tempdir( CLEANUP => 1 );
 my $root = tempdir( CLEANUP => 1 );
@@ -307,6 +308,63 @@ is_deeply $updated,
      position    => 1
     },
     'rediscovery preserves ordering, disposition and responses';
+
+# Independently recognized owner, two historical domains and one current copy.
+my $address = 'https://tracker.empornium.sx/announce';
+my $emp     = sub ( $label, $domain, $number, $extra = '' ) {
+  my $comment = "https://www.empornium.$domain/torrents.php?id=$number";
+  $add->(
+          $label,
+          'd8:announce'
+              . length( $address )
+              . ":$address"
+              . '7:comment'
+              . length( $comment )
+              . ":$comment"
+              . $extra
+              . '4:infod4:name1:pee' );
+};
+my $review = sub {
+  $refresh->();
+  my ( $owner ) = $dbh->selectrow_array(
+                     "SELECT tracker_id FROM trackers WHERE name='Empornium'" );
+  my $report = HBClient::Keeper::Selection->plan( $db, $scan, $result );
+  my ( $proposal ) =
+      grep { $_->{tracker_id} == $owner } values %{$report->{plans}};
+  return $proposal;
+};
+$emp->( 'IS', 'is', 31 );
+$emp->( 'ME', 'me', 31 );
+is $review->()->{reason}, 'comment_reconstruction',
+    'no existing corrected copy';
+$emp->( 'SX', 'sx', 31 );
+my $proposal = $review->();
+is $proposal->{pass}, 'C3a', 'confirmed domain equivalence';
+is $dbh->selectrow_array( 'SELECT path FROM torrent_occurrences WHERE hbid=?',
+                          undef, $proposal->{proposed_hbid} ),
+    'SX.torrent', 'current original wins';
+is $dbh->selectrow_array(
+"SELECT count(*) FROM domain_replacements WHERE scope='TRACKER' AND context='METADATA' AND status='CONFIRMED' AND last_applied IS NULL"
+), 2, 'seed once without applying';
+my $resolver = HBClient::Torrent::Domains->new( $db );
+is $resolver->resolve(
+                       'www.empornium.me',
+                       context    => 'COMMENT',
+                       tracker_id => $tracker
+)->{disposition}, 'UNCHANGED', 'other tracker untouched';
+$emp->( 'RICHME', 'me', 31, '8:encoding1:z' );
+is $review->()->{reason}, 'incomplete_corrected_copy',
+    'preserve richer old representation';
+$emp->( 'RICHSX', 'sx', 31, '8:encoding1:z' );
+is $review->()->{pass}, 'C3a', 'complete corrected representation now exists';
+$dbh->do( "UPDATE domain_replacements SET status='DISABLED'" );
+is $review->()->{pass}, 'C', 'disabled rules stay disabled';
+$dbh->do( "UPDATE domain_replacements SET status='CONFIRMED'" );
+$emp->( 'DIFFERENT', 'sx', 32 );
+is $review->()->{pass}, 'C', 'different ID remains unresolved';
+is $dbh->selectrow_array(
+"SELECT count(keeper_hbid) FROM torrent_trackers JOIN trackers USING(tracker_id) WHERE name='Empornium'"
+), 0, 'C3a never designates';
 
 # Remove only synthetic occurrences in the disposable fixture.
 $dbh->do(

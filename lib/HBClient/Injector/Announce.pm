@@ -135,7 +135,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
   my ( %observations, %traps, %known, %defaults, %pending );
   my $result = {observations => \%observations};
   unless ( keys %$decoded ) { return $result; }
-  my $domains     = HBClient::Torrent::Domains->new( $db );
+  my $domains     = HBClient::Torrent::Domains->new( $db, blocks_only => 1 );
   my $credentials = HBClient::Credentials->new( $db );
   $result->{credentials} = $credentials;
   for my $row (

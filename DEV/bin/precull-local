@@ -112,7 +112,7 @@ for my $pass ( 1, 2 ) {
       say "Keeper $name ",
           join( ' ',
                 map { "$_=" . ( $by_owner{$name}{$_} // 0 ) }
-                    qw(A B C1 C2a C2b C2c C deferred) );
+                    qw(A B C1 C2a C2b C2c C3a C deferred) );
     }
     for my $key ( sort keys %{$report->{counts}} ) {
       say "Keeper $key $report->{counts}{$key}";
@@ -122,6 +122,7 @@ for my $pass ( 1, 2 ) {
     }
     say
 "Keeper provisional $provisional, omitted endpoint associations retained $omitted";
+    say "Keeper designated ", scalar grep { defined $_->{keeper_hbid} } @$after;
     say "Keeper proposals ", scalar( keys %selected ),
         ", unchanged relationships ", scalar( @$after );
     $db->close;

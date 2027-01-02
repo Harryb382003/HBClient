@@ -147,6 +147,49 @@ for my $bad (
              {%rule, include_subdomains => 0, %$bad},
              'reject invalid replacement: ' . join( ',', sort keys %$bad ) );
 }
+my %scope    = ( relationship_id => 1, tracker_id => 1, context => 'COMMENT' );
+my $resolver = HBClient::Torrent::Domains->new( $db );
+my $resolved =
+    $resolver->resolve_url( 'https://www.old.example/torrents.php?id=123',
+                            %scope );
+is $resolved->{replacement_id}, $first,
+    'relationship before tracker and global';
+is $resolved->{url}, 'https://www.new.example/torrents.php?id=123',
+    'replace just hostname on lost host';
+is $resolver->resolve( 'image.old.example', %scope, context => 'COVER_URL' )
+    ->{replacement}, 'image.new.example', 'downward authority';
+is $resolver->resolve( 'www.old.example', %scope, context => 'ANNOUNCE_LIST' )
+    ->{disposition}, 'BLOCKED', 'metadata never redirects announces';
+is $resolver->resolve( 'unrelatedold.example', %scope )->{disposition},
+    'UNCHANGED', 'complete DNS label only';
+
+for my $url (
+              'https://user@old.example/torrents.php?id=123',
+              'https://old.example/torrents.php?id=123&key=private',
+              'text https://old.example/torrents.php?id=123' )
+{
+  is $resolver->resolve_url( $url, %scope )->{disposition}, 'DEFERRED',
+      'avoid unreviewed URL structures';
+}
+$domain->( 'image.new.example', 'QUARANTINED' );
+$insert->(
+           $table,
+           {
+            %rule,
+            context      => 'COMMENT',
+            status       => 'REJECTED',
+            confirmed_on => undef
+           } );
+$resolver = HBClient::Torrent::Domains->new( $db );
+is $resolver->resolve( 'image.old.example', %scope, context => 'COVER_URL' )
+    ->{disposition}, 'BLOCKED', 'recheck derived destination';
+is $resolver->resolve( 'www.old.example', %scope )->{disposition}, 'REJECTED',
+    'specific rejection overrides broader authority';
+is $resolver->resolve(
+                       'www.old.example', %scope,
+                       relationship_id => 2,
+                       tracker_id      => 2
+)->{disposition}, 'RESOLVED', 'other relationship independent';
 my $suggestion = $insert->(
                             $table,
                             {
@@ -217,5 +260,36 @@ eval { $h->do( 'DELETE FROM domains WHERE domain_id=?', undef, $a ) };
 like $@, qr/constraint/i, 'referenced domains retained';
 is scalar @{$h->selectall_arrayref( 'PRAGMA foreign_key_check' )}, 0,
     'foreign keys intact';
+
+# Both a suffix rule and a host-only rule may cover the very same host.
+my $origin = $domain->( 'start.test' );
+my $middle = $domain->( 'middle.test' );
+my $final  = $domain->( 'final.test' );
+$insert->(
+           $table,
+           {
+            %global,
+            source_domain_id => $origin,
+            target_domain_id => $middle
+           } );
+$insert->(
+           $table,
+           {%global, source_domain_id => $middle, target_domain_id => $final} );
+$resolver = HBClient::Torrent::Domains->new( $db );
+is $resolver->resolve( 'www.start.test', %scope )->{replacement},
+    'www.final.test', 'confirmed chain preserves prefix';
+$insert->(
+           $table,
+           {
+            %global,
+            source_domain_id   => $origin,
+            target_domain_id   => $c,
+            include_subdomains => 0
+           } );
+$resolver = HBClient::Torrent::Domains->new( $db );
+is $resolver->resolve( 'start.test', %scope )->{disposition}, 'AMBIGUOUS',
+    'equally specific conflicting targets deferred';
+is $resolver->resolve( 'www.start.test', %scope )->{replacement},
+    'www.final.test', 'exact-only rule cannot redirect child';
 $db->close;
 done_testing;

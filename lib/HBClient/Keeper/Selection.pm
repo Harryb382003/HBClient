@@ -6,6 +6,8 @@ use feature     qw(signatures);
 use Storable    qw(nfreeze);
 use Time::HiRes ();
 
+use HBClient::Torrent::Domains;
+
 # Plan against a retained local scan. Require fresh announce inspection
 # (inspect_known on reused profiles) because SQL templates omit bad URLs.
 # A caller may identify managed hbids explicitly. Never guess from a path.
@@ -145,6 +147,7 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
 
   # Only C2c needs durable evidence. Fetch it once, on first use.
   my $retained;
+  my $domains = HBClient::Torrent::Domains->new( $db );
   my @reasons = qw(existing managed fixed external readonly);
   for my $relationship ( @$relationships ) {
     my ( $key, $ih, $owner, $keeper ) =
@@ -194,9 +197,53 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
         $plan->{reason} = 'missing_metadata';
         next;
       }
+
+      # Only unresolved descriptive conflicts need C3a. Compare a temporary
+      # projection and retain only originals already carrying the final URL.
+      my $corrected = 0;
+      unless ( keys %descriptive || keys %$complete ) {
+        my $projection =
+            _comment_projection( $domains, $relationship, $result->{decoded},
+                                 \%digests );
+        if ( $projection->{ambiguous} ) {
+          $db->{errors}->report(
+                               condition  => 'ambiguous_domain_replacement',
+                               severity   => 'NOTICE',
+                               scope      => 'TORRENT',
+                               ih         => $ih,
+                               tracker_id => $owner,
+                               field      => 'comment',
+                               operation  => 'keeper selection',
+                               message => 'Ambiguous comment domain replacement'
+          );
+        }
+        if ( $projection->{records} ) {
+          $complete = _complete_variants( $projection->{records},
+                                          $ih, \%digests, \%descriptive );
+          if ( keys %descriptive ) {
+            for my $md5 ( keys %digests ) {
+              unless (    $projection->{original}
+                       && $projection->{original}{$md5} )
+              {
+                delete $complete->{$md5};
+                delete $descriptive{$md5};
+              }
+            }
+            unless ( keys %descriptive ) {
+              $plan->{pass} = 'C';
+              $plan->{reason} =
+                  $projection->{original}
+                  ? 'incomplete_corrected_copy'
+                  : 'comment_reconstruction';
+              next;
+            }
+            $corrected = 1;
+          }
+        }
+      }
       if ( keys %$complete ) {
         $plan->{pass} = 'C1';
-        if ( keys %$complete > 1 ) { ++$counts{C1_ties}; }
+        if ( !$corrected && keys %$complete > 1 ) { ++$counts{C1_ties}; }
       } elsif ( keys %descriptive ) {
 
         # C2 compares verified endpoint IDs only within this ih and owner.
@@ -237,8 +284,13 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
           $plan->{pass}                 = 'C2c';
           $plan->{provisional}          = 1;
           $plan->{descriptive_variants} = scalar keys %descriptive;
-          if ( keys %descriptive > 1 ) { ++$counts{C2c_ties}; }
+          if ( !$corrected && keys %descriptive > 1 ) { ++$counts{C2c_ties}; }
         }
+      }
+      if ( $corrected ) {
+        $plan->{coverage_pass} = $plan->{pass};
+        ++$counts{'C3a_' . $plan->{pass}};
+        $plan->{pass} = 'C3a';
       }
       $plan->{complete_variants} = scalar keys %$complete;
       my $choices = $plan->{provisional} ? \%descriptive : $complete;
@@ -261,6 +313,42 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
   }
   for my $plan ( values %plans ) { ++$counts{$plan->{pass}}; }
   return {plans => \%plans, counts => \%counts};
+}
+
+# C3a accepts only a host change. Scheme, torrent ID and every other
+# byte must agree. Never mutate decoded data shared with another tracker.
+sub _comment_projection ( $domains, $relationship, $decoded, $digests ) {
+  my ( %comments, %original, %records );
+  my $final;
+  for my $md5 ( sort keys %$digests ) {
+    my $record = $decoded->{$md5};
+    $records{$md5} = $record;
+    my $url = $record->{outer}{comment};
+    unless ( defined $url && length $url ) { next; }
+    if     ( ref $url )                    { return {}; }
+    my $resolution = $comments{$url} //=
+        $domains->resolve_url(
+                             $url,
+                             context         => 'COMMENT',
+                             tracker_id      => $relationship->{tracker_id},
+                             relationship_id => $relationship->{relationship_id}
+        );
+    if ( $resolution->{disposition} eq 'AMBIGUOUS' ) {
+      return {ambiguous => 1};
+    }
+    unless ( defined $resolution->{url} ) { return {}; }
+    $final //= $resolution->{url};
+    unless ( $resolution->{url} eq $final ) { return {}; }
+    if     ( $url eq $final )               { $original{$md5} = 1; }
+    else {
+      $records{$md5} =
+          {%$record, outer => {%{$record->{outer}}, comment => $final}};
+    }
+  }
+  unless ( keys %comments > 1 ) { return {}; }
+  return {
+          records  => \%records,
+          original => keys( %original ) ? \%original : undef};
 }
 
 # Each representation is a subset of the union of distinct path/value

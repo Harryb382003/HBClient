@@ -4,6 +4,8 @@ use common::sense;
 
 use feature qw(signatures);
 
+use HBClient::Torrent::Domains;
+
 # Reuse the authority parsed by Announce. Only DNS names enter the registry.
 sub inspect ( $class, $decoded, $observations ) {
   for my $md5 ( keys %$observations ) {
@@ -44,6 +46,7 @@ sub inspect ( $class, $decoded, $observations ) {
 
 # last_seen records acquisition, never a cache hit or network liveness.
 sub retain ( $class, $db, $observations ) {
+  $class->_seed_metadata_rules( $db );
   my %seen;
   for my $entry ( values %$observations ) {
     for my $host ( keys %{$entry->{hosts}} ) { $seen{$host} = 1; }
@@ -61,10 +64,10 @@ sub retain ( $class, $db, $observations ) {
     if ( $old ) {
       $ids{$host} = $old->{domain_id};
       if ( defined $old->{last_seen} && $old->{last_seen} >= $now ) { next; }
-      $changes{$host} =
-          {last_seen => $old->{discovered_on} > $now
-           ? $old->{discovered_on}
-           : $now};
+      $changes{$host} = {
+                         last_seen => $old->{discovered_on} > $now
+                         ? $old->{discovered_on}
+                         : $now};
     } else {
       $changes{$host} =
           {hostname => $host, discovered_on => $now, last_seen => $now};
@@ -97,5 +100,67 @@ sub retain ( $class, $db, $observations ) {
     $ids{$host} = $report->{identities}{$host}{domain_id};
   }
   return \%ids;
+}
+
+# The recognized announce endpoint identifies the owner. Never infer ownership
+# from comment hosts. Existing decisions, including disabled rules, survive.
+sub _seed_metadata_rules ( $class, $db ) {
+  my $endpoints = $db->select(
+                               table  => 'tracker_endpoints',
+                               fields => [qw(tracker_id)],
+                               where  => {hostname => 'tracker.empornium.sx'} );
+  my %owners = map { $_->{tracker_id} => 1 }
+      grep { defined $_->{tracker_id} } @$endpoints;
+  unless ( keys %owners == 1 ) { return; }
+  my ( $owner ) = keys %owners;
+  my $tracker = $db->select(
+                             table  => 'trackers',
+                             fields => ['name'],
+                             where  => {tracker_id => $owner} );
+  unless ( $tracker->[0]{name} eq 'Empornium' ) { return; }
+  my @sources = qw(empornium.is empornium.me);
+  my $target  = 'empornium.sx';
+  my $rows = $db->select(
+                          table  => 'domains',
+                          fields => [qw(domain_id hostname)],
+                          where  => {hostname => [ @sources, $target ]} );
+  my %ids = map { lc( $_->{hostname} ) => $_->{domain_id} } @$rows;
+  my $rules = $db->select(
+                           table  => 'domain_replacements',
+                           fields => [qw(source_domain_id context)],
+                           where  => {tracker_id => $owner} );
+  my %decided = map { $_->{source_domain_id} => 1 }
+      grep { $_->{context} eq 'METADATA' } @$rules;
+  my @pending = grep { !defined $ids{$_} || !$decided{$ids{$_}} } @sources;
+  unless ( @pending )                                               { return; }
+  if ( HBClient::Torrent::Domains->new( $db )->blocked( $target ) ) { return; }
+  $db->transaction(
+    sub {
+      my $now = time;
+      for my $host ( @pending, $target ) {
+        $ids{$host} //= $db->insert(
+                       table   => 'domains',
+                       records => [ {hostname => $host, discovered_on => $now} ]
+        )->[0]{domain_id};
+      }
+      for my $source ( @pending ) {
+        $db->insert(
+                     table   => 'domain_replacements',
+                     records => [
+                                  {
+                                   source_domain_id   => $ids{$source},
+                                   target_domain_id   => $ids{$target},
+                                   scope              => 'TRACKER',
+                                   tracker_id         => $owner,
+                                   source_context     => 'ANNOUNCE',
+                                   context            => 'METADATA',
+                                   include_subdomains => 1,
+                                   status             => 'CONFIRMED',
+                                   discovered_on      => $now,
+                                   confirmed_on       => $now}
+                     ] );
+      }
+      return {ok => 1};
+    } );
 }
 1;
