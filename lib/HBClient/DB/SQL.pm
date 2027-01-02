@@ -44,6 +44,15 @@ my %tables = (
                         fields => [qw(hbid field tier position endpoint_id)],
                         update => 1,
   },
+  torrent_tracker_endpoints => {
+    key         => [qw(relationship_id endpoint_id)],
+    numeric_key => {relationship_id => 1, endpoint_id => 1},
+    immutable   => [qw(tracker_id discovered_on)],
+    fields      => [
+      qw(relationship_id tracker_id endpoint_id tier position status last_result discovered_on last_seen last_attempt last_success)
+    ],
+    update => 1,
+  },
   torrent_trackers => {
     key         => [qw(relationship_id)],
     generated   => 'relationship_id',

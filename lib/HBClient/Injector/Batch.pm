@@ -81,6 +81,7 @@ sub required_operations ( $self, $changes ) {
                  $table eq 'files'
               || $table eq 'occurrences'
               || $table eq 'announces'
+              || $table eq 'tracker_endpoints'
               || $table eq 'tracker_relationships' )
             && ref $rows eq 'ARRAY' )
     {

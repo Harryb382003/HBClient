@@ -31,7 +31,7 @@ $old->transaction(
 $old->close;
 my $db     = HBClient::DB::Core->new( root => $root );
 my $status = $db->initialize;
-is $status->{schema_version}, 13, 'migration';
+is $status->{schema_version}, 14, 'migration';
 my $occ = 'torrent_occurrences';
 is_deeply $db->select( table => $occ, fields => [qw(hbid source)] ),
     [ {hbid => 1, source => 'migration'} ],

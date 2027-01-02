@@ -193,6 +193,107 @@ is $db->{dbh}->selectrow_array(
            'SELECT count(keeper_hbid) FROM torrent_trackers WHERE tracker_id=?',
            undef, $tracker ),
     0, 'C2 never designates keepers';
+
+# Repeated announcements, copies and tiers should all converge on one
+# association per endpoint, independently of any keeper designation.
+my $dbh = $db->{dbh};
+my ( $relationship ) =
+    $dbh->selectrow_array(
+              'SELECT relationship_id FROM torrent_trackers WHERE tracker_id=?',
+              undef, $tracker );
+my $table = 'torrent_tracker_endpoints';
+my $rows = $db->select(
+               table  => $table,
+               fields => [qw(relationship_id endpoint_id status tier position)],
+               where  => {relationship_id => $relationship} );
+is scalar @$rows, 2, 'two distinct endpoint associations';
+my ( $one, $two ) = map { $_->{endpoint_id} } @$rows;
+my $key = {relationship_id => $relationship, endpoint_id => $one};
+$db->update(
+             table => $table,
+             where => $key,
+             set   => {
+                     status       => 'ACTIVE',
+                     tier         => 1,
+                     position     => 1,
+                     last_result  => 'UNREGISTERED',
+                     last_attempt => 100,
+                     last_success => 90
+             } );
+is $dbh->selectrow_array(
+                  'SELECT status FROM torrent_trackers WHERE relationship_id=?',
+                  undef, $relationship ),
+    'PENDING', 'endpoint response remains local';
+my $reject = sub ( $sql, $why, @args ) {
+  eval { $dbh->do( $sql, undef, @args ) };
+  like $@, qr/constraint failed/i, $why;
+};
+for my $bad (
+              "tier=NULL",                 "position=NULL",
+              "tier=0",                    "position=-1",
+              "status='UNKNOWN'",          "last_result='NONSENSE'",
+              "last_seen=discovered_on-1", "last_success=101",
+              "last_attempt=NULL" )
+{
+  $reject->(
+"UPDATE torrent_tracker_endpoints SET $bad WHERE relationship_id=? AND endpoint_id=?",
+    "reject $bad", $relationship, $one );
+}
+for my $bad ( "status='ACTIVE'", "tier=1,position=1", "position=1", "tier=1" ) {
+  $reject->(
+"UPDATE torrent_tracker_endpoints SET $bad WHERE relationship_id=? AND endpoint_id=?",
+    "reject $bad on second endpoint", $relationship, $two );
+}
+my $insert =
+'INSERT INTO torrent_tracker_endpoints(relationship_id,tracker_id,endpoint_id,discovered_on) VALUES(?,?,?,1)';
+$reject->( $insert, 'duplicate association', $relationship, $tracker, $one );
+$reject->( $insert, 'foreign relationship',  1,             $tracker, $one );
+$reject->( $insert, 'foreign endpoint',      $relationship, $tracker, 1 );
+$reject->(
+           'DELETE FROM tracker_endpoints WHERE endpoint_id=?',
+           'endpoint protected', $one );
+$reject->(
+           'DELETE FROM torrent_trackers WHERE relationship_id=?',
+           'relationship protected',
+           $relationship );
+$dbh->do(
+'UPDATE torrent_tracker_endpoints SET discovered_on=1,last_seen=2 WHERE relationship_id=?',
+  undef, $relationship );
+$refresh->();
+my $updated = $db->select(
+                     table  => $table,
+                     fields => [qw(last_seen status last_result tier position)],
+                     where  => $key
+)->[0];
+cmp_ok delete $updated->{last_seen}, '>', 2,
+    'rediscovery refreshes association';
+is_deeply $updated,
+    {
+     status      => 'ACTIVE',
+     last_result => 'UNREGISTERED',
+     tier        => 1,
+     position    => 1
+    },
+    'rediscovery preserves ordering, disposition and responses';
+
+# Remove only synthetic occurrences in the disposable fixture.
+$dbh->do(
+"DELETE FROM torrent_occurrences WHERE path IN ('SECOND.torrent','PARTIAL.torrent','BOTH.torrent')"
+);
+is $dbh->selectrow_array(
+'SELECT count(DISTINCT endpoint_id) FROM torrent_announces JOIN tracker_endpoints USING(endpoint_id) WHERE tracker_id=?',
+  undef,
+  $tracker
+    ),
+    1, 'one endpoint remains in physical evidence';
+is $dbh->selectrow_array(
+       'SELECT count(*) FROM torrent_tracker_endpoints WHERE relationship_id=?',
+       undef, $relationship ),
+    2, 'both associations survive occurrence retirement';
+$reject->(
+'DELETE FROM tracker_endpoints WHERE endpoint_id=(SELECT endpoint_id FROM tracker_endpoints WHERE tracker_id=? AND port=8002)',
+  'retained association alone protects endpoint',
+  $tracker );
 open my $changed, '>>', "$root/D.torrent" or die $!;
 print $changed 'x';
 close $changed;

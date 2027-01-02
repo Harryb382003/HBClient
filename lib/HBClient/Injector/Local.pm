@@ -245,10 +245,27 @@ sub retain ( $self, $result ) {
   for my $row (
                 @{
                   $db->select( table  => 'torrent_trackers',
-                               fields => [qw(ih tracker_id)] )} )
+                               fields => [qw(ih tracker_id relationship_id)] )}
+      )
   {
     if ( defined $row->{tracker_id} ) {
-      $linked{$row->{ih}}{$row->{tracker_id}} = 1;
+      $linked{$row->{ih}}{$row->{tracker_id}} = $row->{relationship_id};
+    }
+  }
+
+  # Rediscovery refreshes only the observation time. Never replace a user's
+  # operational order or the outcome of an earlier communication attempt.
+  my %observed;
+  if ( keys %$changes && keys %linked ) {
+    for my $row (
+         @{
+           $db->select(
+             table  => 'torrent_tracker_endpoints',
+             fields => [qw(relationship_id endpoint_id discovered_on last_seen)]
+           )} )
+    {
+      $observed{$row->{relationship_id}}{$row->{endpoint_id}} =
+          $row->{last_seen} // $row->{discovered_on};
     }
   }
   my @position = qw(field tier position endpoint_id);
@@ -294,10 +311,26 @@ sub retain ( $self, $result ) {
 
     # Keep all independent tracker relationships, even across identical copies.
     my $ih = $data->{occurrences}[0]{ih};
-    my %needed;
+    my ( %needed, %seen );
+    my $now = time;
     for my $link ( @links ) {
-      my $tracker = $owner{$link->{endpoint_id}};
-      if ( defined $tracker && !$linked{$ih}{$tracker} ) {
+      my $endpoint = $link->{endpoint_id};
+      my $tracker  = $owner{$endpoint};
+      unless ( defined $tracker && !$seen{$endpoint}++ ) { next; }
+      my $relationship = $linked{$ih}{$tracker};
+      my $prior_time =
+          defined $relationship ? $observed{$relationship}{$endpoint} : undef;
+      if ( defined $prior_time && $prior_time >= $now ) { next; }
+      my $association = {
+                         tracker_id  => $tracker,
+                         endpoint_id => $endpoint,
+                         last_seen   => $now};
+      unless ( defined $prior_time ) {
+        $association->{discovered_on} = $now;
+        $association->{status}        = 'PENDING';
+      }
+      push @{$data->{tracker_endpoints}}, $association;
+      unless ( defined $relationship ) {
         $needed{$tracker} = 1;
       }
     }
@@ -378,7 +411,38 @@ sub retain ( $self, $result ) {
       $relationships = $db->insert( table   => 'torrent_trackers',
                                     records => $data->{tracker_relationships} );
     }
-    return {ih => $ih, hbids => \@ids, relationships => $relationships};
+
+    # Resolve generated parent IDs inside this attempt. A retry may receive
+    # different IDs, so never publish them into the pre-batch lookup.
+    my %parents = %{$linked{$ih} // {}};
+    for my $index ( 0 .. $#$relationships ) {
+      my $tracker = $data->{tracker_relationships}[$index]{tracker_id};
+      $parents{$tracker} = $relationships->[$index]{relationship_id};
+    }
+    my ( @keys, @new_links );
+    for my $entry ( @{$data->{tracker_endpoints} // []} ) {
+      my $parent = $parents{$entry->{tracker_id}};
+      my $key =
+          {relationship_id => $parent, endpoint_id => $entry->{endpoint_id}};
+      push @keys, $key;
+      if ( exists $entry->{discovered_on} ) {
+        push @new_links, {%$entry, relationship_id => $parent};
+      } else {
+        $db->update(
+                     table => 'torrent_tracker_endpoints',
+                     where => $key,
+                     set   => {last_seen => $entry->{last_seen}} );
+      }
+    }
+    if ( @new_links ) {
+      $db->insert( table   => 'torrent_tracker_endpoints',
+                   records => \@new_links );
+    }
+    return {
+            ih            => $ih,
+            hbids         => \@ids,
+            relationships => $relationships,
+            associations  => \@keys};
   };
   my $read = sub ( $identities ) {
     my @ids = map { @{$_->{hbids}} } values %$identities;
@@ -406,13 +470,35 @@ sub retain ( $self, $result ) {
              fields => [qw(relationship_id ih tracker_id discovered_on status)],
              where  => {relationship_id => \@relationships} );
     my %relationships = map { $_->{relationship_id} => $_ } @$saved;
-    my %actual        = map { $_->{ih} => {torrent => $_} } @$torrents;
+    my ( %parents, %associations );
+
+    for my $identity ( values %$identities ) {
+      for my $key ( @{$identity->{associations}} ) {
+        $parents{$key->{relationship_id}} = 1;
+      }
+    }
+    my $entries = $db->select(
+      table  => 'torrent_tracker_endpoints',
+      fields => [
+        qw(relationship_id tracker_id endpoint_id discovered_on last_seen status)
+      ],
+      where => {relationship_id => [ keys %parents ]} );
+    for my $entry ( @$entries ) {
+      $associations{$entry->{relationship_id}}{$entry->{endpoint_id}} = $entry;
+    }
+    my %actual = map { $_->{ih} => {torrent => $_} } @$torrents;
 
     for my $ih ( keys %$identities ) {
       my $ids = $identities->{$ih}{relationships};
       if ( @$ids ) {
         $actual{$ih}{tracker_relationships} =
             [ map { $relationships{$_->{relationship_id}} } @$ids ];
+      }
+      my $keys = $identities->{$ih}{associations};
+      if ( @$keys ) {
+        $actual{$ih}{tracker_endpoints} =
+            [ map { $associations{$_->{relationship_id}}{$_->{endpoint_id}} }
+              @$keys ];
       }
       my @announces;
       my $index = 0;
