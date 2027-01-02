@@ -8,12 +8,14 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 
 use HBClient::Injector::Announce;
 use HBClient::Injector::Batch;
+use HBClient::Injector::Domains;
 use HBClient::Source::Local;
 use HBClient::Torrent::Bencode;
 
 my @stat_fields = qw(inode size mtime ctime);
-my @fields =
-    ( qw(hbid ih md5 volume_uuid path announce_inspected_on), @stat_fields );
+my @fields = (
+     qw(hbid ih md5 volume_uuid path announce_inspected_on domain_inspected_on),
+     @stat_fields );
 
 sub new ( $class, %options ) {
   my ( $db, $errors ) = @options{qw(db errors)};
@@ -62,7 +64,9 @@ sub compare ( $self, $scan, %options ) {
     if     ( exists $digest{$md5} && $digest{$md5} ne $ih ) {
       $ambiguous{$md5} = 1;
     }
-    if ( defined $old->{announce_inspected_on} ) {
+    if (    defined $old->{announce_inspected_on}
+         && defined $old->{domain_inspected_on} )
+    {
       $inspected{$md5} //= $old->{hbid};
     }
     $digest{$md5} = $ih;
@@ -185,6 +189,7 @@ sub compare ( $self, $scan, %options ) {
     if ( $deduplicate && $mode eq 'include' && $old ) { $existing{$md5} = 1; }
     if (    $unchanged
          && defined $old->{announce_inspected_on}
+         && defined $old->{domain_inspected_on}
          && !$options{inspect_known} )
     {
       next;
@@ -196,6 +201,7 @@ sub compare ( $self, $scan, %options ) {
                path                  => $relative,
                last_seen             => $now,
                announce_inspected_on => $now,
+               domain_inspected_on   => $now,
                map { $_ => $file->{$_} } @stat_fields};
     if   ( $old ) { $row->{hbid}          = $old->{hbid}; }
     else          { $row->{discovered_on} = $now; $row->{source} = 'local'; }
@@ -204,8 +210,9 @@ sub compare ( $self, $scan, %options ) {
     }
     if ( $deduplicate && $mode eq 'include' && !$old ) {
       $writable{$md5} //= $row;
+    } else {
+      push @{$changes{$ih}{occurrences}}, $row;
     }
-    else { push @{$changes{$ih}{occurrences}}, $row; }
   }
   for my $md5 ( sort keys %writable ) {
     if ( $existing{$md5} ) { next; }
@@ -215,6 +222,8 @@ sub compare ( $self, $scan, %options ) {
   my $inspection =
       HBClient::Injector::Announce->inspect( $db, $self->{errors}, \%decoded,
                                              \%groups );
+  HBClient::Injector::Domains->inspect( \%decoded,
+                                        $inspection->{observations} );
   $counts{announce_inspections} = scalar keys %{$inspection->{observations}};
   $counts{variant_md5}          = scalar keys %variants;
   $counts{variant_ih}           = scalar keys %variant_ih;
@@ -238,6 +247,8 @@ sub retain ( $self, $result ) {
   $result->{counts}{endpoints_inserted} =
       HBClient::Injector::Announce->retain( $db, $inspection );
   HBClient::Injector::Announce->assign( $db, $inspection );
+  my $domain_ids =
+      HBClient::Injector::Domains->retain( $db, $inspection->{observations} );
   my ( %owner, %linked );
   for my $row (
                 @{
@@ -299,10 +310,19 @@ sub retain ( $self, $result ) {
                            table  => 'torrent_announces',
                            fields => [ 'hbid', @position ],
                            where  => {hbid => [ keys %required ]} );
+  my @domain_fields = qw(hbid domain_id context reference_count);
+  my $previous_domains = $db->select(
+                                      table  => 'torrent_domains',
+                                      fields => \@domain_fields,
+                                      where  => {hbid => [ keys %required ]} );
+  my %cached;
+  for my $entry ( @$previous_domains ) {
+    push @{$cached{delete $entry->{hbid}}}, $entry;
+  }
   for my $entry ( @$prior ) { push @{$stored{$entry->{hbid}}}, $entry; }
   for my $data  ( values %$changes ) {
     my $index = 0;
-    my @links;
+    my ( @links, @domains );
     for my $row ( @{$data->{occurrences}} ) {
       my $md5         = $row->{md5};
       my $observation = $inspection->{observations}{$md5};
@@ -317,8 +337,28 @@ sub retain ( $self, $result ) {
              occurrence_index => $index,
              map { $_ => $entry->{$_} } @position};
       }
+      if ( $observation ) {
+        my $hosts = $observation->{hosts};
+        for my $host ( sort { $domain_ids->{$a} <=> $domain_ids->{$b} }
+                       keys %$hosts )
+        {
+          for my $context ( sort keys %{$hosts->{$host}} ) {
+            push @domains,
+                {
+                 occurrence_index => $index,
+                 domain_id        => $domain_ids->{$host},
+                 context          => $context,
+                 reference_count  => $hosts->{$host}{$context}};
+          }
+        }
+      } else {
+        for my $entry ( @{$cached{$result->{inspected}{$md5}} // []} ) {
+          push @domains, {occurrence_index => $index, %$entry};
+        }
+      }
       ++$index;
     }
+    $data->{domains}   = \@domains;
     $data->{announces} = \@links;
 
     # Keep all independent tracker relationships, even across identical copies.
@@ -418,6 +458,34 @@ sub retain ( $self, $result ) {
         $db->prune_announces( $id, [ values %{$previous{$id}} ] );
       }
     }
+
+    # Reconcile only inspected occurrences. Rebuild the delta on each retry.
+    my ( %stale, @added );
+    for my $id ( @ids ) {
+      for my $old ( @{$cached{$id} // []} ) {
+        $stale{$id}{"$old->{domain_id}/$old->{context}"} = $old;
+      }
+    }
+    for my $entry ( @{$data->{domains}} ) {
+      my $id  = $ids[ delete $entry->{occurrence_index} ];
+      my $old = delete $stale{$id}{"$entry->{domain_id}/$entry->{context}"};
+      unless ( $old ) { push @added, {hbid => $id, %$entry}; next; }
+      if     ( $old->{reference_count} != $entry->{reference_count} ) {
+        my $count = delete $entry->{reference_count};
+        $db->update(
+                     table => 'torrent_domains',
+                     where => {hbid            => $id, %$entry},
+                     set   => {reference_count => $count} );
+      }
+    }
+    if ( @added ) {
+      $db->insert( table => 'torrent_domains', records => \@added );
+    }
+    for my $id ( keys %stale ) {
+      if ( keys %{$stale{$id}} ) {
+        $db->prune_domains( $id, [ values %{$stale{$id}} ] );
+      }
+    }
     my $relationships = [];
     if ( $data->{tracker_relationships} ) {
       $relationships = $db->insert( table   => 'torrent_trackers',
@@ -471,6 +539,14 @@ sub retain ( $self, $result ) {
                              table  => 'torrent_announces',
                              fields => [ 'hbid', @position ],
                              where  => {hbid => \@ids} );
+    my $references = $db->select(
+                                  table  => 'torrent_domains',
+                                  fields => \@domain_fields,
+                                  where  => {hbid => \@ids} );
+    my %domains_by_id;
+    for my $entry ( @$references ) {
+      push @{$domains_by_id{delete $entry->{hbid}}}, $entry;
+    }
     my %ordered;
     for my $link ( @$links ) { push @{$ordered{delete $link->{hbid}}}, $link; }
     my @relationships = map {
@@ -512,14 +588,18 @@ sub retain ( $self, $result ) {
             [ map { $associations{$_->{relationship_id}}{$_->{endpoint_id}} }
               @$keys ];
       }
-      my @announces;
+      my ( @announces, @domains );
       my $index = 0;
       for my $id ( @{$identities->{$ih}{hbids}} ) {
+        for my $entry ( @{$domains_by_id{$id} // []} ) {
+          push @domains, {occurrence_index => $index, %$entry};
+        }
         for my $entry ( @{$ordered{$id} // []} ) {
           push @announces, {occurrence_index => $index, %$entry};
         }
         ++$index;
       }
+      $actual{$ih}{domains}   = \@domains;
       $actual{$ih}{announces} = \@announces;
       $actual{$ih}{occurrences} =
           [ map { $by_id{$_} } @{$identities->{$ih}{hbids}} ];

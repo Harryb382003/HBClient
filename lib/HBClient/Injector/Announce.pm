@@ -241,6 +241,10 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
       my ( $host, $port ) = ( lc $1, $2 );
       $port //= $ports{$scheme};
       $host =~ s/\.\z//;
+
+      # Keep hostname evidence even when operation is blocked.
+      my $context = $field eq 'announce' ? 'ANNOUNCE' : 'ANNOUNCE_LIST';
+      ++$inspection->{hosts}{$host}{$context};
       if ( $domains->blocked( $host ) ) {
         $entry->{status} = 'QUARANTINED';
         $reason = 'blocked';

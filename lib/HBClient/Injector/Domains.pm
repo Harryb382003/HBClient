@@ -1,0 +1,101 @@
+package HBClient::Injector::Domains;
+use v5.40;
+use common::sense;
+
+use feature qw(signatures);
+
+# Reuse the authority parsed by Announce. Only DNS names enter the registry.
+sub inspect ( $class, $decoded, $observations ) {
+  for my $md5 ( keys %$observations ) {
+    my $outer    = $decoded->{$md5}{outer};
+    my $metadata = ref $outer->{metadata} eq 'HASH' ? $outer->{metadata} : {};
+    my $hosts    = $observations->{$md5}{hosts} //= {};
+    for my $field (
+                    [ 'COMMENT',     $outer->{comment} ],
+                    [ 'COVER_URL',   $metadata->{'cover url'} ],
+                    [ 'DESCRIPTION', $metadata->{description} ],
+                    [ 'COVER_URL',   $outer->{'cover url'} ],
+                    [ 'DESCRIPTION', $outer->{description} ] )
+    {
+      my ( $context, $value ) = @$field;
+      unless ( defined $value && !ref $value ) { next; }
+
+      # BBCode may contain hundreds of links. Never retain the path or query.
+      while ( $value =~
+        m{\bhttps?://([a-z0-9.-]+)(?::[0-9]{1,5})?(?=[/?#\s<>"'\[\]()]|\z)}iag )
+      {
+        my $host = lc $1;
+        $host =~ s/\.\z//;
+        ++$hosts->{$host}{$context};
+      }
+    }
+    for my $host ( keys %$hosts ) {
+      unless ( length( $host ) <= 253
+        && $host =~ /[a-z]/
+        && $host =~
+/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\z/
+          )
+      {
+        delete $hosts->{$host};
+      }
+    }
+  }
+}
+
+# last_seen records acquisition, never a cache hit or network liveness.
+sub retain ( $class, $db, $observations ) {
+  my %seen;
+  for my $entry ( values %$observations ) {
+    for my $host ( keys %{$entry->{hosts}} ) { $seen{$host} = 1; }
+  }
+  unless ( keys %seen ) { return {}; }
+  my $rows = $db->select(
+                      table  => 'domains',
+                      fields => [qw(domain_id hostname discovered_on last_seen)]
+  );
+  my %stored = map { lc( $_->{hostname} ) => $_ } @$rows;
+  my $now    = time;
+  my ( %changes, %ids );
+  for my $host ( sort keys %seen ) {
+    my $old = $stored{$host};
+    if ( $old ) {
+      $ids{$host} = $old->{domain_id};
+      if ( defined $old->{last_seen} && $old->{last_seen} >= $now ) { next; }
+      $changes{$host} =
+          {last_seen => $old->{discovered_on} > $now
+           ? $old->{discovered_on}
+           : $now};
+    } else {
+      $changes{$host} =
+          {hostname => $host, discovered_on => $now, last_seen => $now};
+    }
+  }
+  unless ( keys %changes ) { return \%ids; }
+  my $report = $db->verified_batches(
+    \%changes,
+    validate => sub ( $key, $data ) { return undef; },
+    write    => sub ( $key, $data ) {
+      if ( exists $ids{$key} ) {
+        my $identity = {domain_id => $ids{$key}};
+        $db->update( table => 'domains', where => $identity, set => $data );
+        return $identity;
+      }
+      return $db->insert( table => 'domains', records => [$data] )->[0];
+    },
+    read => sub ( $identities ) {
+      my @numbers = map { $_->{domain_id} } values %$identities;
+      my $saved = $db->select(
+                     table  => 'domains',
+                     fields => [qw(domain_id hostname discovered_on last_seen)],
+                     where  => {domain_id => \@numbers} );
+      return {map { lc( $_->{hostname} ) => $_ } @$saved};
+    } );
+  unless ( $report->{ok} && @{$report->{committed}} == keys %changes ) {
+    die "Incomplete domain inventory\n";
+  }
+  for my $host ( keys %changes ) {
+    $ids{$host} = $report->{identities}{$host}{domain_id};
+  }
+  return \%ids;
+}
+1;

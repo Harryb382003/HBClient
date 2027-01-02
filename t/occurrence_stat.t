@@ -40,7 +40,7 @@ $old->{dbh}->do( 'UPDATE torrent_occurrences SET keeper=1' );
 $old->close;
 my $db    = HBClient::DB::Core->new( root => $root );
 my $after = $db->initialize;
-is $after->{schema_version}, 15,                     'upgraded';
+is $after->{schema_version}, 16,                     'upgraded';
 is $after->{database_id},    $before->{database_id}, 'same database';
 is_deeply $db->select(
                   table  => 'torrent_trackers',

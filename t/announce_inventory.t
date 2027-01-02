@@ -42,7 +42,7 @@ $old->transaction(
   } );
 $old->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 15, 'upgrade populated v11';
+is $db->initialize->{schema_version}, 16, 'upgrade populated v11';
 my $dbh = $db->{dbh};
 is_deeply $dbh->selectall_arrayref(
 'SELECT relationship_id,tracker_id,endpoint_id,status,tier,position,discovered_on FROM torrent_tracker_endpoints'
@@ -136,6 +136,12 @@ for my $sql (
 my ( $id ) = $dbh->selectrow_array(
                 "SELECT hbid FROM torrent_occurrences WHERE path='b.torrent'" );
 ok $id, 'stable writable representative';
+is $dbh->selectrow_array( "SELECT count(*) FROM torrent_domains" ), 12,
+    'four domain contexts per retained announce copy';
+is $dbh->selectrow_array(
+    "SELECT count(*) FROM torrent_occurrences WHERE domain_inspected_on IS NULL"
+), 1, 'legacy occurrence unknown, empty inspected occurrence known';
+$dbh->do( "UPDATE domains SET last_seen=NULL WHERE hostname='new.example'" );
 save( 'a', $full );
 my $warm = $scan->();
 is $injector->retain( $warm ), 0,
@@ -151,6 +157,12 @@ $dbh->do(
        'UPDATE torrent_occurrences SET announce_inspected_on=NULL WHERE hbid=?',
        undef, $id );
 is $injector->retain( $scan->() ), 1, 'backfill omitted inspection';
+is $dbh->selectrow_array(
+"SELECT count(*) FROM torrent_domains JOIN torrent_occurrences USING(hbid) WHERE path='ro3.torrent'"
+), 4, 'cached domains inherited';
+is $dbh->selectrow_array(
+          "SELECT last_seen FROM domains WHERE hostname='new.example'" ), undef,
+    'cache reuse does not refresh domain clock';
 save( 'b', 'd8:announce' . length( $wss ) . ":$wss" . $info );
 my $refresh = $scan->();
 is $injector->retain( $refresh ), 2,
@@ -182,6 +194,75 @@ is(
     ),
     4,
     'child rows count towards limit' );
+
+my $comment =
+'https://Site.example./one https://site.example/two http://127.0.0.1/ https://user:secret@private.example/';
+my $cover = 'https://img.example/cover';
+my $description =
+    '[img]https://img.example/1[/img][img]https://img.example/2[/img]';
+my $meta =
+      'd7:comment'
+    . length( $comment )
+    . ":$comment"
+    . '4:infod4:name1:xe8:metadatad9:cover url'
+    . length( $cover )
+    . ":$cover"
+    . '11:description'
+    . length( $description )
+    . ":$description" . 'ee';
+save( 'b', $meta );
+is $injector->retain( $scan->() ), 1, 'metadata acquisition';
+my $query =
+'SELECT hostname,context,reference_count FROM torrent_domains JOIN domains USING(domain_id) WHERE hbid=? ORDER BY context';
+is_deeply $dbh->selectall_arrayref( $query, undef, $id ),
+    [
+      [ 'site.example', 'COMMENT',     2 ],
+      [ 'img.example',  'COVER_URL',   1 ],
+      [ 'img.example',  'DESCRIPTION', 2 ]
+    ],
+    'context counts, no IP or userinfo';
+my ( $domain ) = $dbh->selectrow_array(
+                "SELECT domain_id FROM domains WHERE hostname='site.example'" );
+
+for my $sql (
+         "INSERT INTO torrent_domains VALUES ($id,$domain,'COMMENT',1)",
+         "INSERT INTO torrent_domains VALUES ($id,$domain,'INVALID',1)",
+         "INSERT INTO torrent_domains VALUES ($id,$domain,'DESCRIPTION',0)",
+         "INSERT INTO torrent_domains VALUES ($id,99999,'COMMENT',1)",
+         "INSERT INTO torrent_domains VALUES (99999,$domain,'COMMENT',1)",
+         "UPDATE torrent_occurrences SET domain_inspected_on=-1 WHERE hbid=$id",
+         "DELETE FROM domains WHERE domain_id=$domain" )
+{
+  eval { $dbh->do( $sql ) };
+  like $@, qr/constraint/i, 'reject invalid domain state';
+}
+$dbh->do(
+     "UPDATE torrent_occurrences SET domain_inspected_on=NULL WHERE hbid=$id" );
+$dbh->do( "UPDATE domains SET last_seen=NULL WHERE domain_id=$domain" );
+is $injector->retain( $scan->() ), 1,
+    'backfill domain inspection independently';
+ok $dbh->selectrow_array(
+                      "SELECT last_seen FROM domains WHERE domain_id=$domain" ),
+    'fresh acquisition updates last_seen';
+is $injector->retain( $scan->() ), 0, 'backfill once';
+my $one = 'https://site.example/only';
+save( 'b', 'd7:comment' . length( $one ) . ":$one" . $info );
+$dbh->do(
+"CREATE TEMP TRIGGER fail_domain BEFORE DELETE ON torrent_domains BEGIN SELECT RAISE(ABORT,'forced failure'); END"
+);
+eval { $injector->retain( $scan->() ) };
+like $@, qr/forced failure/, 'domain failure rolls back inspection';
+$dbh->do( 'DROP TRIGGER fail_domain' );
+is $injector->retain( $scan->() ), 1, 'retry unchanged input after rollback';
+is_deeply $dbh->selectall_arrayref( $query, undef, $id ),
+    [ [ 'site.example', 'COMMENT', 1 ] ], 'update count and prune old contexts';
+save( 'b', 'invalid' );
+is $injector->retain( $scan->() ), 0, 'failed decode skipped';
+is_deeply $dbh->selectall_arrayref( $query, undef, $id ),
+    [ [ 'site.example', 'COMMENT', 1 ] ], 'failed decode preserves references';
+$dbh->do( "DELETE FROM torrent_occurrences WHERE hbid=$id" );
+is_deeply $dbh->selectall_arrayref( $query, undef, $id ), [],
+    'occurrence deletion cascades';
 $db->verify;
 $db->close;
 done_testing;

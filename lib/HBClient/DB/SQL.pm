@@ -65,6 +65,13 @@ my %tables = (
                         fields => [qw(hbid field tier position endpoint_id)],
                         update => 1,
   },
+  torrent_domains => {
+                      key         => [qw(hbid domain_id context)],
+                      numeric_key => {hbid => 1, domain_id => 1},
+                      immutable   => [],
+                      fields => [qw(hbid domain_id context reference_count)],
+                      update => 1,
+  },
   torrent_tracker_endpoints => {
     key         => [qw(relationship_id endpoint_id)],
     numeric_key => {relationship_id => 1, endpoint_id => 1},
@@ -105,7 +112,7 @@ my %tables = (
     immutable   => ['ih'],
     numeric_key => {hbid => 1},
     fields      => [
-      qw(hbid ih md5 volume_uuid path size mtime inode ctime announce_inspected_on source discovered_on last_seen)
+      qw(hbid ih md5 volume_uuid path size mtime inode ctime announce_inspected_on domain_inspected_on source discovered_on last_seen)
     ],
     update => 1,
   },
@@ -181,6 +188,20 @@ sub prune_announces ( $self, $hbid, $positions ) {
         $delete->execute( $hbid, @$row{qw(field tier position)} );
       }
       return scalar @$positions;
+    } );
+}
+
+sub prune_domains ( $self, $hbid, $references ) {
+  return $self->_sql_write(
+    sub {
+      my $delete =
+          $self->{dbh}->prepare(
+        'DELETE FROM torrent_domains WHERE hbid=? AND domain_id=? AND context=?'
+          );
+      for my $row ( @$references ) {
+        $delete->execute( $hbid, @$row{qw(domain_id context)} );
+      }
+      return scalar @$references;
     } );
 }
 
