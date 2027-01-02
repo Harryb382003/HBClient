@@ -79,6 +79,7 @@ for my $pass ( 1, 2 ) {
     my %owners = map { $_->{tracker_id} => $_->{name} }
         @{$db->select( table => 'trackers', fields => [qw(tracker_id name)] )};
     my ( %by_owner, %choices, %selected );
+    my ( $provisional, $omitted ) = ( 0, 0 );
     for my $row ( @$after ) {
       my $id = $row->{relationship_id};
       unless ( exists $previous{$id}
@@ -90,6 +91,10 @@ for my $pass ( 1, 2 ) {
       my $pass = $plan->{pass};
       my $name = $owners{$plan->{tracker_id} // ''} // 'pending';
       ++$by_owner{$name}{$pass};
+      if ( $plan->{provisional} ) {
+        ++$provisional;
+        $omitted += scalar @{$plan->{omitted_endpoint_ids}};
+      }
       if ( defined $plan->{proposed_hbid}
            && $selected{$plan->{proposed_hbid}}++ )
       {
@@ -101,7 +106,7 @@ for my $pass ( 1, 2 ) {
       say "Keeper $name ",
           join( ' ',
                 map { "$_=" . ( $by_owner{$name}{$_} // 0 ) }
-                    qw(A B C1 C2a C2b C deferred) );
+                    qw(A B C1 C2a C2b C2c C deferred) );
     }
     for my $key ( sort keys %{$report->{counts}} ) {
       say "Keeper $key $report->{counts}{$key}";
@@ -109,6 +114,8 @@ for my $pass ( 1, 2 ) {
     for my $key ( sort keys %choices ) {
       say "Keeper reason $key $choices{$key}";
     }
+    say
+"Keeper provisional $provisional, omitted endpoint associations retained $omitted";
     say "Keeper proposals ", scalar( keys %selected ),
         ", unchanged relationships ", scalar( @$after );
     $db->close;

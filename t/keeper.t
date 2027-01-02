@@ -174,11 +174,43 @@ is $db->{dbh}
     'RICH.torrent', 'preserve richer description';
 $add->( 'SECOND', 'd8:announce' . $alternate . $suffix );
 my $split = $custom->();
-is $split->{reason}, 'incomplete_endpoint_coverage',
-    'distinct port requires coverage';
-ok !defined $split->{proposed_hbid}, 'no synthesized keeper';
+is $split->{pass}, 'C2c', 'split endpoints permit provisional selection';
+ok $split->{provisional}, 'proposal explicitly provisional';
+is $split->{complete_variants}, 0, 'no complete physical representation';
+is $split->{proposed_hbid}, $single->{proposed_hbid},
+    'rich existing copy selected';
+my $handle = $db->{dbh};
+my ( $alternate_id ) =
+    $handle->selectrow_array(
+   'SELECT endpoint_id FROM tracker_endpoints WHERE tracker_id=? AND port=8002',
+   undef, $tracker );
+is_deeply $split->{omitted_endpoint_ids}, [$alternate_id],
+    'missing endpoint identified without URL';
+my ( $parent ) =
+    $handle->selectrow_array(
+              'SELECT relationship_id FROM torrent_trackers WHERE tracker_id=?',
+              undef, $tracker );
+$handle->do(
+'DELETE FROM torrent_tracker_endpoints WHERE relationship_id=? AND endpoint_id=?',
+  undef, $parent, $alternate_id );
+my $missing =
+    HBClient::Keeper::Selection->plan( $db, $scan, $result )->{plans}{$parent};
+is $missing->{reason}, 'missing_endpoint_association',
+    'occurrence evidence alone is insufficient';
+ok !defined $missing->{proposed_hbid}, 'missing association blocks proposal';
 $add->( 'PARTIAL', $primary . $tiers . $suffix );
-is $custom->()->{pass}, 'C', 'coverage and metadata must coexist';
+is $custom->()->{pass}, 'C2c',
+    'reinspection restores association, still no complete copy';
+$add->( 'ALTRICH', 'd8:announce' . $alternate . '7:comment1:a' . $suffix );
+my $tie = $custom->();
+is $tie->{descriptive_variants}, 2, 'both rich variants eligible';
+my ( $managed_id ) = $handle->selectrow_array(
+          "SELECT hbid FROM torrent_occurrences WHERE path='ALTRICH.torrent'" );
+my $preferred =
+    HBClient::Keeper::Selection->plan( $db, $scan, $result, {$managed_id => 1} )
+    ->{plans}{$parent};
+is $preferred->{proposed_hbid}, $managed_id,
+    'storage preference resolves provisional tie';
 $add->( 'BOTH', $primary . $tiers . '7:comment1:a' . $suffix );
 my $both = $custom->();
 is $both->{pass}, 'C2b', 'independent tracker with full coverage';
@@ -278,7 +310,7 @@ is_deeply $updated,
 
 # Remove only synthetic occurrences in the disposable fixture.
 $dbh->do(
-"DELETE FROM torrent_occurrences WHERE path IN ('SECOND.torrent','PARTIAL.torrent','BOTH.torrent')"
+"DELETE FROM torrent_occurrences WHERE path IN ('SECOND.torrent','PARTIAL.torrent','BOTH.torrent','ALTRICH.torrent')"
 );
 is $dbh->selectrow_array(
 'SELECT count(DISTINCT endpoint_id) FROM torrent_announces JOIN tracker_endpoints USING(endpoint_id) WHERE tracker_id=?',

@@ -142,6 +142,9 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
          rank        => $rank,
          credentials => [ keys %credentials ]};
   }
+
+  # Only C2c needs durable evidence. Fetch it once, on first use.
+  my $retained;
   my @reasons = qw(existing managed fixed external readonly);
   for my $relationship ( @$relationships ) {
     my ( $key, $ih, $owner, $keeper ) =
@@ -177,6 +180,7 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
       $plan->{reason} = 'no_safe_choice';
       next;
     }
+    my ( %all, %coverage );
     $plan->{pass} = @eligible == 1 ? 'A' : 'B';
     if ( keys %digests > 1 ) {
 
@@ -197,7 +201,6 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
 
         # C2 compares verified endpoint IDs only within this ih and owner.
         # Never synthesize a list or choose a preferred domain or protocol.
-        my ( %all, %coverage );
         for my $md5 ( keys %digests ) {
           for my $entry (
                          @{$result->{inspection}{observations}{$md5}{entries}} )
@@ -213,19 +216,46 @@ sub plan ( $class, $db, $scan, $result, $managed = {} ) {
         if ( keys %$complete ) {
           $plan->{pass} = keys %all == 1 ? 'C2a' : 'C2b';
         } else {
-          $plan->{reason} = 'incomplete_endpoint_coverage';
+
+          # A provisional copy can omit endpoints only if this exact
+          # relationship retains them independently of the source files.
+          # This neither authorizes communication nor retires any copy.
+          unless ( defined $retained ) {
+            $retained = {};
+            my $rows = $db->select( table  => 'torrent_tracker_endpoints',
+                                    fields => [qw(relationship_id endpoint_id)]
+            );
+            for my $row ( @$rows ) {
+              $retained->{$row->{relationship_id}}{$row->{endpoint_id}} = 1;
+            }
+          }
+          if ( grep { !$retained->{$key}{$_} } keys %all ) {
+            $plan->{pass}   = 'deferred';
+            $plan->{reason} = 'missing_endpoint_association';
+            next;
+          }
+          $plan->{pass}                 = 'C2c';
+          $plan->{provisional}          = 1;
+          $plan->{descriptive_variants} = scalar keys %descriptive;
+          if ( keys %descriptive > 1 ) { ++$counts{C2c_ties}; }
         }
       }
       $plan->{complete_variants} = scalar keys %$complete;
-      unless ( keys %$complete ) {
+      my $choices = $plan->{provisional} ? \%descriptive : $complete;
+      unless ( keys %$choices ) {
         $plan->{pass} = 'C';
         next;
       }
-      @eligible = grep { $complete->{$_->{md5}} } @eligible;
+      @eligible = grep { $choices->{$_->{md5}} } @eligible;
     }
     my ( $best ) =
         sort { $a->{rank} <=> $b->{rank} || $a->{hbid} <=> $b->{hbid} }
         @eligible;
+    if ( $plan->{provisional} ) {
+      my $present = $coverage{$best->{md5}};
+      $plan->{omitted_endpoint_ids} =
+          [ sort { $a <=> $b } grep { !$present->{$_} } keys %all ];
+    }
     $plan->{proposed_hbid} = $best->{hbid};
     $plan->{reason}        = $reasons[ $best->{rank} ];
   }
