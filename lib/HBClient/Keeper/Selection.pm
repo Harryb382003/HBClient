@@ -6,6 +6,7 @@ use feature     qw(signatures);
 use Storable    qw(nfreeze);
 use Time::HiRes ();
 
+use HBClient::Tags;
 use HBClient::Torrent::Domains;
 
 # Plan against a retained local scan. Require fresh announce inspection
@@ -384,15 +385,16 @@ sub _complete_variants ( $decoded, $ih, $digests, $descriptive = {} ) {
           next;
         }
 
-        # Only taglist has set semantics. Keep tiers and unknown lists
-        # ordered, and distinguish integer references from byte strings.
+        # Compare tag membership by library label. Preserve type and order
+        # for all other lists.
         if (    @$path == 1
              && $path->[0] eq 'metadata'
              && $key eq 'taglist'
              && ref $value eq 'ARRAY' )
         {
           for my $tag ( @$value ) {
-            $items{nfreeze( [ $location, 'tag', $tag ] )} = 1;
+            my $label = HBClient::Tags->label( $tag );
+            $items{nfreeze( [ $location, 'tag', $label ] )} = 1;
           }
         } else {
           my $item = nfreeze( [ $location, 'value', $value ] );

@@ -108,6 +108,11 @@
 
 ### Embedded taglists
 
+- [ ] Add a dedicated, resumable Tag Cleanup mode for the entire library. Show the original tag and distinct torrent count, selectable similar library tags with counts, and an editable replacement side by side. Let the user keep, skip, or review later. Save progress, filters and pending decisions across sessions. Preview the affected torrents and offer explicit global scope where applicable. Never merge solely on similarity.
+- [ ] Write a detailed tag user guide with worked examples of acquisition, search, name matching, assigning and removing, global and per-torrent suppression, deleting, renaming, merging, redirects, exportability and resuming cleanup. Explain what survives reacquisition and which operations can change a keeper. Preserve original bencoded types for untouched entries during future consolidation.
+
+- [ ] Match torrent names against a curated, user-editable subset of the tag library. Let users choose which tags participate and how to match word boundaries and separators. Suggest matches for review, respect global and per-torrent suppression, and leave unrelated tags out of the search.
+
 - [ ] Remove a tag from a torrent silently. Only when that removal reduces active usage from one distinct ih to zero, ask whether to keep the unused tag in the library (default), suppress it globally or delete it from the library. Dismissing the prompt keeps the tag and the individual removal. Never prompt for an already unused tag. Recheck usage before a global action. Explain that suppression is reversible and confirm deletion separately because it forgets aliases and suppression decisions and permits reacquisition. Keep the library entry in unattended mode.
 
 - [ ] Add an optional new-tag review through the shared runtime decision API. Ask once per unseen spelling across the scan, with options to accept, suppress, redirect to an existing tag or decide later. Keep deferred choices pending across restarts, including headless runs. Never prompt inside acquisition or a database transaction.

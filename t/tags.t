@@ -16,7 +16,7 @@ local $ENV{HOME} = tempdir( CLEANUP => 1 );
 my $root = tempdir( CLEANUP => 1 );
 my $old  = tempdir( CLEANUP => 1 );
 for my $file ( glob 'share/migrations/*.sql' ) {
-  unless ( $file =~ /0017_/ ) { copy( $file, $old ) or die $!; }
+  unless ( $file =~ /001[78]_/ ) { copy( $file, $old ) or die $!; }
 }
 my $legacy = HBClient::DB::Core->new( root => $root, migrations => $old );
 $legacy->db_create;
@@ -30,8 +30,13 @@ $legacy->transaction(
     return {ok => 1};
   } );
 $legacy->close;
+copy( 'share/migrations/0017_tags.sql', $old ) or die $!;
+my $v17 = HBClient::DB::Core->new( root => $root, migrations => $old );
+$v17->initialize;
+$v17->{dbh}->do( 'UPDATE torrent_occurrences SET tag_inspected_on=123' );
+$v17->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 17, 'upgrade populated version 16';
+is $db->initialize->{schema_version}, 18, 'upgrade populated version 17';
 my $h = $db->{dbh};
 is $h->selectrow_array( 'SELECT tag_inspected_on FROM torrent_occurrences' ),
     undef, 'legacy tag state unknown';
@@ -58,7 +63,11 @@ my $add  = sub ( $file, $name, @tags ) {
   print $fh "d4:infod4:name1:"
       . $name
       . "e8:metadatad7:taglistl"
-      . join( '', map { length( $_ ) . ":$_" } @tags ) . 'eee';
+      . join(
+             '',
+             map { ref $_ eq 'SCALAR' ? 'i' . $$_ . 'e' : length( $_ ) . ":$_" }
+                  @tags
+      ) . 'eee';
   close $fh;
   my @s = Time::HiRes::lstat( $path );
   $scan->{files}{$path} = {
@@ -271,6 +280,29 @@ $invalid->(
   'cannot chain alias' );
 is scalar @{$h->selectall_arrayref( 'PRAGMA foreign_key_check' )}, 0,
     'foreign keys intact';
+my ( $year, $zero, $negative, $large ) =
+    ( '2025', '0', '-1', '1234567890123456789012345' );
+$add->( 'INT', 'n', \$year, '2025', '02025', \$zero, \$negative, \$large );
+my $result     = $injector->compare( $scan );
+my ( $record ) = values %{$result->{decoded}};
+my $list       = $record->{outer}{metadata}{taglist};
+is $injector->retain( $result ), 1,        'mixed typed list acquired';
+is ref $list->[0],               'SCALAR', 'original integer retained';
+is ref $list->[1],               '',       'original string retained';
+is_deeply $active->( $record->{ih} ),
+    [ sort ( '-1', '0', '02025', '2025', $large ) ],
+    'one label per exact spelling with no numeric conversion';
+$library->remove( $record->{ih}, $id->( '2025' ) );
+$run->( 1 );
+is_deeply $active->( $record->{ih} ), [ sort ( '-1', '0', '02025', $large ) ],
+    'integer reacquisition respects suppression';
+$library->rename( $id->( '2025' ), 'Year.2025' );
+$add->( 'INT2', 'r', \$year );
+is $run->(), 1, 'integer-only list acquired';
+my ( $int_ih ) = $h->selectrow_array(
+               "SELECT ih FROM torrent_occurrences WHERE path='INT2.torrent'" );
+is_deeply $active->( $int_ih ), ['Year.2025'], 'integer follows redirect';
+is $run->(), 0, 'unchanged scan skips integer tags';
 $db->verify;
 $db->close;
 done_testing;

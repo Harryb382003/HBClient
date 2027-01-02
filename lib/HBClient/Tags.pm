@@ -53,6 +53,13 @@ sub create ( $self, $tag, %options ) {
   )->[0]{tag_id};
 }
 
+# Project integer references as decimal labels without changing the original
+# type or rounding large integers. Never coerce digit-only strings to numbers.
+sub label ( $class, $value ) {
+  if ( ref $value eq 'SCALAR' ) { return $$value; }
+  return $value;
+}
+
 sub remove ( $self, $ih, $id ) {
   return
       $self->{db}->update(

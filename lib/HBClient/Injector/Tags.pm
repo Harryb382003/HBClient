@@ -5,6 +5,8 @@ use common::sense;
 use Encode  qw(decode FB_CROAK LEAVE_SRC);
 use feature qw(signatures);
 
+use HBClient::Tags;
+
 # Library entries may stand alone. Assignments commit with the ih and its
 # inspection marker. No decision here grants permission to edit a file.
 sub prepare ( $class, $db, $errors, $result ) {
@@ -18,7 +20,8 @@ sub prepare ( $class, $db, $errors, $result ) {
     my $list    = $metadata->{taglist};
     my $invalid = ref $list ne 'ARRAY';
     unless ( $invalid ) {
-      for my $name ( @$list ) {
+      for my $entry ( @$list ) {
+        my $name = HBClient::Tags->label( $entry );
         my $text = eval {
           defined $name && !ref $name
               ? decode( 'UTF-8', $name, FB_CROAK | LEAVE_SRC )

@@ -439,4 +439,20 @@ is_deeply $winners->( {comment => 'a'}, {metadata => {title => 'b'}} ), [],
     'complementary fields have no winner';
 is_deeply $winners->( {x => [ 'a', 'b' ]}, {x => [ 'b', 'a' ]} ), [],
     'unknown list order preserved';
+my $year = '2025';
+is_deeply $winners->(
+                      {metadata => {taglist => [ \$year, '2025' ]}},
+                      {metadata => {taglist => ['2025']}}
+    ),
+    [qw(a b)], 'integer and text share tag membership';
+is_deeply $winners->(
+                      {metadata => {taglist => [ \$year ]}},
+                      {metadata => {taglist => ['02025']}}
+    ),
+    [], 'leading zeros remain distinct';
+is_deeply $winners->(
+                      {metadata => {other => [ \$year ]}},
+                      {metadata => {other => ['2025']}}
+    ),
+    [], 'other bencoded types still distinct';
 done_testing;
