@@ -373,7 +373,8 @@ sub _complete_variants ( $decoded, $ih, $digests, $descriptive = {} ) {
              !@$path
              && (    $key eq 'creation date'
                   || $key eq 'created by'
-                  || $key eq 'modification date' ) )
+                  || $key eq 'modification date'
+                  || $key eq 'encoding' ) )
         {
           next;
         }

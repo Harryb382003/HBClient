@@ -65,7 +65,7 @@ sub context ( %fields ) {
       $safe{$key} = 0 + $id;
     }
   }
-  if ( ( $fields{field} // '' ) =~ /\Aannounce(?:-list)?\z/ ) {
+  if ( ( $fields{field} // '' ) =~ /\A(?:announce(?:-list)?|encoding)\z/ ) {
     $safe{field} = $fields{field};
   }
 

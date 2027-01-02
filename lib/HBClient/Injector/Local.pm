@@ -51,7 +51,7 @@ sub compare ( $self, $scan, %options ) {
        %locations, %digest, %known,    %ambiguous,  %groups,
        %changes,   %issues, %variants, %variant_ih, %decoded );
   my %counts = map { $_ => 0 }
-      qw(unchanged hashed decoded duplicates failed variant_occurrences variant_decode_us);
+      qw(unchanged hashed decoded duplicates failed unexpected_encodings variant_occurrences variant_decode_us);
   my ( %inspected, %writable, %existing );
   my $inventory =
       $db->select( table => 'torrent_occurrences', fields => \@fields );
@@ -138,6 +138,33 @@ sub compare ( $self, $scan, %options ) {
         $ih = $meta->{ih};
         if ( defined $previous && $previous ne $ih ) {
           die "Stored identity mismatch\n";
+        }
+
+        # Inspect once per decoded representation. Keep raw declarations
+        # out of diagnostics and never transcode the original metadata.
+        if ( exists $meta->{outer}{encoding} ) {
+          my $encoding = $meta->{outer}{encoding};
+          unless (    defined $encoding
+                   && !ref $encoding
+                   && $encoding =~ /\AUTF-?8\z/ia )
+          {
+            ++$counts{unexpected_encodings};
+            my $variant = 'non-UTF-8 declaration';
+            if ( ref $encoding || !defined $encoding || !length $encoding ) {
+              $variant = 'malformed declaration';
+            }
+            $self->{errors}->report(
+                         condition => 'unexpected_encoding',
+                         severity  => 'NOTICE',
+                         scope     => 'TORRENT',
+                         operation => 'local acquisition',
+                         field     => 'encoding',
+                         variant   => $variant,
+                         message => 'Unexpected top-level encoding declaration',
+                         ih      => $ih,
+                         md5     => $md5,
+                         uuid    => $uuid );
+          }
         }
         if ( !defined $previous && ( $known{$ih} || exists $groups{$ih} ) ) {
           $variants{$md5}  = 1;

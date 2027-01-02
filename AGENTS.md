@@ -4,6 +4,8 @@
 
 Build a practical standalone BitTorrent client with strong recovery capabilities. Favor readable code and simple solutions to demonstrated problems. Let generic diagnostics capture uncommon cases and put peripheral improvements in TODO.md so the core client keeps moving forward.
 
+- Implement known common cases first. Route unexpected variants to the generic DEV handler with safe, useful context and continue unaffected work. Use observed frequency, severity and practical consequences to prioritize specific handlers. Rare conditions may remain generic indefinitely. Preserve safety checks when an operation cannot proceed reliably.
+
 - Use Perlbrew Perl exclusively, including for tests and tools. Never use system Perl. Use Perl 5.40 signatures and common::sense.
 - Before saving Perl changes, run the user's Perlbrew perltidy with ~/.perltidyrc on every changed Perl file, including tests. Review the result and run tests after formatting.
 - Optimize for following an operation from beginning to end. Normally keep single-caller logic inline. Extract substantial repeated logic shared by multiple callers. Leave a few straightforward lines inline. Apply the same restraint to module boundaries.
@@ -46,6 +48,8 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 - Distinguish key classification from value availability, requiredness, edit permission and SQL storage. Keep incomplete discoveries possible. Preserve unknown keys and tally them by distinct ih. Separate dynamic dictionary entries and importer-generated labels from actual metainfo keys.
 
 ## Keeper provenance
+
+- Preserve the original top-level `encoding` declaration when present. Exclude it from completeness and ranking. Report unexpected declarations during acquisition without transcoding or rewriting the source.
 
 - Preserve the original top-level `creation date` and `created by` values verbatim when present, including across HBClient rewrites. If absent, an otherwise necessary consolidation may supply them from another candidate. Missing or competing provenance never affects completeness, ranking or tie-breaking and never triggers a conflict, consolidation or rewrite on its own.
 - Record a separate HBClient `modification date` only on a successful metainfo rewrite. Ignore it for keeper selection. Selection, copying and relocation leave the dates unchanged. Keep all such edits outside the original encoded `info` dictionary.
@@ -96,6 +100,13 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 
 - Ordinary scans retain every distinct occurrence, including byte-identical writable copies. Reuse decoded data by digest. Keeper selection may run independently and never authorizes culling, consolidation, relocation, rewriting or deletion.
 - Cleanup is opt-in per operation. Only an explicit deduplication request in cleanup mode permits pre-culling. Metadata consolidation is a separate choice. Leave every unselected operation off in both interactive and headless runs.
+
+- Tag Cleanup operates independently of torrent cleanup. Users can organize the library without changing torrent files, and recovery or keeper selection can proceed without a tag review. Never let one operation implicitly enable the other.
+
+## Decisions and learning from review
+
+- Automate deterministic decisions within authorized scope. For ambiguous cases, show the evidence, likely alternatives and impact. Leave the choice with the user, persist progress and allow review to resume later. Pending decisions are normal work. Continue unrelated processing without reporting a user deferral as an error.
+- Reuse explicit decisions within their original scope. Learn from accepted and rejected suggestions to rank similar future choices and avoid repeated prompts. Explain why a suggestion appears. Similarity alone never authorizes a merge, edit, deletion or global rule. Let users inspect, revise and forget learned preferences. Honor explicit exceptions and never treat skipping or deferring as approval.
 
 ## Domain correction authority
 

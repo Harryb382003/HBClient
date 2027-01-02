@@ -98,10 +98,32 @@ is( $bad->{issues}{"$dir/a.torrent"},
 is( $bad->{issues}{"$dir/bad.torrent"},
     'torrent_decode_failed', 'invalid input isolated' );
 is( $bad->{counts}{unchanged}, 3, 'other records continue' );
+
+for my $label ( qw(5:UTF-8 4:utf8 6:SECRET 0: i1e) ) {
+  $save->( "enc" . length( $label ) . substr( $label, 0, 1 ),
+           "d8:encoding" . $label . "4:infod4:name1:vee" );
+}
+$save->( 'duplicate', 'd8:encoding6:SECRET4:infod4:name1:vee' );
+my $inspect = $injector->compare( $scan->() );
+is $inspect->{counts}{unexpected_encodings}, 3,
+    'unexpected declarations once per digest';
+is $injector->retain( $inspect ), 6,
+    'unusual declarations do not reject occurrences';
+is $injector->compare( $scan->() )->{counts}{unexpected_encodings}, 0,
+    'cached files do not repeat notices';
 $db->close;
 open my $dev, '<:raw', "$root/DEV/errors.log" or die $!;
+my @logs = <$dev>;
+unlike join( '', @logs ), qr/SECRET/,
+    'raw declaration excluded from diagnostics';
+my @encoding = grep { $_->{condition} eq 'unexpected_encoding' }
+    map { decode_json( $_ ) } @logs;
+ok scalar @encoding, 'unexpected declaration reaches DEV';
+is $encoding[0]{dispatch},       'generic',  'no dedicated handler required';
+is $encoding[0]{context}{field}, 'encoding', 'field retained';
+like $encoding[0]{context}{ih}, qr/^[a-f0-9]{40}$/, 'torrent identifiable';
 my ( $notice ) = grep { $_->{condition} eq 'known_ih_unrecognized_md5' }
-    map { decode_json( $_ ) } <$dev>;
+    map { decode_json( $_ ) } @logs;
 is( $notice->{dispatch}, 'generic', 'variant reaches DEV diagnostics' );
 like( $notice->{context}{md5},
       qr/^[a-f0-9]{32}$/, 'diagnostic includes digest' );

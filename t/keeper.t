@@ -352,10 +352,13 @@ is $resolver->resolve(
                        context    => 'COMMENT',
                        tracker_id => $tracker
 )->{disposition}, 'UNCHANGED', 'other tracker untouched';
-$emp->( 'RICHME', 'me', 31, '8:encoding1:z' );
+$emp->( 'LABEL', 'me', 31, '8:encoding1:z' );
+is $review->()->{pass}, 'C3a',
+    'unexpected declaration does not block corrected copy';
+$emp->( 'RICHME', 'me', 31, '8:encoding1:z5:extra1:x' );
 is $review->()->{reason}, 'incomplete_corrected_copy',
     'preserve richer old representation';
-$emp->( 'RICHSX', 'sx', 31, '8:encoding1:z' );
+$emp->( 'RICHSX', 'sx', 31, '8:encoding1:z5:extra1:x' );
 is $review->()->{pass}, 'C3a', 'complete corrected representation now exists';
 $dbh->do( "UPDATE domain_replacements SET status='DISABLED'" );
 is $review->()->{pass}, 'C', 'disabled rules stay disabled';
@@ -455,4 +458,10 @@ is_deeply $winners->(
                       {metadata => {other => ['2025']}}
     ),
     [], 'other bencoded types still distinct';
+is_deeply $winners->( {encoding => 'UTF-8'}, {} ), [qw(a b)],
+    'declaration optional';
+is_deeply $winners->( {encoding => 'other'}, {encoding => 'UTF-8'} ),
+    [qw(a b)], 'conflicting declarations do not affect ranking';
+is_deeply $winners->( {metadata => {encoding => 'UTF-8'}}, {} ), ['a'],
+    'nested encoding remains significant';
 done_testing;
