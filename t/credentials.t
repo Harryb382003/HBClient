@@ -39,7 +39,7 @@ $old->transaction(
 $old->close;
 chmod 0644, "$root/hbclient.db" or die $!;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 14, 'upgrade populated v10';
+is $db->initialize->{schema_version}, 15, 'upgrade populated v10';
 is( ( stat "$root/hbclient.db" )[2] & 0777, 0600, 'private database' );
 is_deeply $db->{dbh}->selectall_arrayref(
 'SELECT default_credential_id,credential_id FROM trackers JOIN torrent_trackers USING(tracker_id)'

@@ -33,6 +33,16 @@ sub new ( $class, %options ) {
 # Classification only. No keeper choice or authorization to dispose of a
 # file follows from a matching digest, even on a writable volume.
 sub compare ( $self, $scan, %options ) {
+
+  # Planning a keeper is independent of discarding duplicate inventory rows.
+  my $cleanup = $options{cleanup} // {};
+  unless ( ref $cleanup eq 'HASH' ) {
+    die "Expected explicit cleanup options\n";
+  }
+  my $deduplicate = $cleanup->{deduplicate} // 0;
+  unless ( !ref $deduplicate && $deduplicate =~ /\A[01]\z/ ) {
+    die "Invalid deduplication option\n";
+  }
   my $db = $self->{db};
   my (
        %locations, %digest, %known,    %ambiguous,  %groups,
@@ -170,9 +180,9 @@ sub compare ( $self, $scan, %options ) {
     push @$members, $path;
     if ( $variants{$md5} ) { ++$counts{variant_occurrences}; }
 
-    # Keep every protected location and one writable representative per
+    # Only explicit deduplication limits new writable locations to one per
     # digest. Prefer an existing path over a newly discovered earlier name.
-    if ( $mode eq 'include' && $old ) { $existing{$md5} = 1; }
+    if ( $deduplicate && $mode eq 'include' && $old ) { $existing{$md5} = 1; }
     if (    $unchanged
          && defined $old->{announce_inspected_on}
          && !$options{inspect_known} )
@@ -192,7 +202,9 @@ sub compare ( $self, $scan, %options ) {
     unless ( $known{$ih} ) {
       $changes{$ih}{torrent} = {ih => $ih, discovered_on => $now};
     }
-    if ( $mode eq 'include' && !$old ) { $writable{$md5} //= $row; }
+    if ( $deduplicate && $mode eq 'include' && !$old ) {
+      $writable{$md5} //= $row;
+    }
     else { push @{$changes{$ih}{occurrences}}, $row; }
   }
   for my $md5 ( sort keys %writable ) {

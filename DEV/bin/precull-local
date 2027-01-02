@@ -12,9 +12,14 @@ use HBClient::Injector::Volume;
 use HBClient::Keeper::Selection;
 use HBClient::Source::Core;
 
-my $keepers = @ARGV && $ARGV[0] eq '--keepers';
-if     ( $keepers ) { shift @ARGV; }
-unless ( @ARGV )    { die "Supply discovery roots\n"; }
+my ( $keepers, $deduplicate ) = ( 0, 0 );
+while ( @ARGV && $ARGV[0] =~ /^--/ ) {
+  my $flag = shift @ARGV;
+  if    ( $flag eq '--keepers' )     { $keepers = 1; }
+  elsif ( $flag eq '--deduplicate' ) { $deduplicate = 1; }
+  else                               { die "Unknown scan option\n"; }
+}
+unless ( @ARGV ) { die "Supply discovery roots\n"; }
 $| = 1;
 my $root   = tempdir( CLEANUP => 1 );
 my $db     = HBClient::DB::Core->new( root => $root );
@@ -46,7 +51,8 @@ for my $pass ( 1, 2 ) {
   for my $entry ( values %{$scan->{volume_plan}{registry}} ) {
     say "$entry->{name}: $entry->{availability} $entry->{permission}";
   }
-  my $result    = $injector->compare( $scan );
+  my $result =
+      $injector->compare( $scan, cleanup => {deduplicate => $deduplicate} );
   my $processed = clock_gettime( CLOCK_MONOTONIC );
   my $counts    = $result->{counts};
   for my $key ( sort keys %$counts ) { say "$key $counts->{$key}"; }

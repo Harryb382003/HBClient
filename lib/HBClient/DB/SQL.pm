@@ -8,6 +8,27 @@ use feature qw(signatures);
 # Only application tables explicitly described here are accessible. Names in
 # prepared statements come from this registry, never from free-form SQL.
 my %tables = (
+  domains => {
+     key         => ['domain_id'],
+     generated   => 'domain_id',
+     numeric_key => {domain_id => 1},
+     immutable   => [qw(hostname discovered_on)],
+     fields      => [
+       qw(domain_id hostname status discovered_on last_seen status_changed_on)],
+     update => 1,
+  },
+  domain_replacements => {
+    key         => ['replacement_id'],
+    generated   => 'replacement_id',
+    numeric_key => {replacement_id => 1},
+    immutable   => [
+      qw(source_domain_id target_domain_id source_context context scope relationship_id tracker_id include_subdomains discovered_on)
+    ],
+    fields => [
+      qw(replacement_id source_domain_id target_domain_id source_context context scope relationship_id tracker_id include_subdomains status discovered_on confirmed_on last_applied)
+    ],
+    update => 1,
+  },
   trackers => {
     key         => [qw(tracker_id)],
     generated   => 'tracker_id',

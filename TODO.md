@@ -22,6 +22,20 @@
 - [ ] Distinguish payload mappings from the client display name (`qBt-name`). The initial survey found 63 of 2,943 resume files with nonempty mappings, including 18 with a display name override. Include examples with and without that override.
 - [ ] Decide how HBClient should preserve valid mappings during import and flag unresolved paths during recovery without modifying the original `info` dictionary.
 
+## GUI — cleanup mode
+
+- [ ] Offer a cleanup dialog with independently selectable, initially unchecked actions. Preview the selected work and leave other operations untouched. Normal keeper selection retains all occurrences.
+  - [ ] Deduplicate torrents
+  - [ ] Consolidate metadata
+- [ ] Extend the checklist as cleanup capabilities become available. Keep headless operation equally explicit.
+- [ ] Apply confirmed domain rules to metadata with the scope, rejection and authority rules in AGENTS.md. Validate the final hostname after prefix substitution and before any use. Keep credential-bearing changes subject to separate approval.
+
+## GUI — tracker and metadata context menus
+
+- [ ] Flag unexpected tracker responses as errant and show the reason. Offer right-click actions such as retry, inspect diagnostics, edit or switch endpoint, disable and preview affected torrents. Finalize the menu during GUI work. Conceal credentials.
+- [ ] Offer right-click actions on comment, cover and embedded metadata links to copy, edit, correct the hostname or view alternatives. Allow opening eligible links on explicit request. Preview affected fields and counts before extending a correction to other torrents, a tracker or the whole library. Keep original values available for undo.
+- [ ] After a confirmed tracker domain migration, automatically apply the same domain substitution to matching metadata hosts within the affected torrent and tracker relationship. Preserve subdomain labels and the rest of the URL. Show the resulting edits together. Leave unrelated hosts and other tracker relationships untouched. Defer credential-bearing or ambiguous links for review. Metadata edits never redirect tracker traffic.
+
 ## GUI — searchable Metadata tab
 
 - [ ] Make HTTP and HTTPS links in comments and `metadata.cover url` clickable. Open only on explicit user action.

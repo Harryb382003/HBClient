@@ -92,6 +92,17 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 - Route questions through a single runtime decision API. Individual modules must never probe for a terminal, detect a GUI, or prompt directly. If interaction is unavailable, defer only the affected work and continue independent tasks.
 - Keep unanswered decisions pending across restarts. Deferral grants no permission and records no refusal. Revalidate identity, availability and permissions before acting on a delayed answer.
 
+## Cleanup mode
+
+- Ordinary scans retain every distinct occurrence, including byte-identical writable copies. Reuse decoded data by digest. Keeper selection may run independently and never authorizes culling, consolidation, relocation, rewriting or deletion.
+- Cleanup is opt-in per operation. Only an explicit deduplication request in cleanup mode permits pre-culling. Metadata consolidation is a separate choice. Leave every unselected operation off in both interactive and headless runs.
+
+## Domain correction authority
+
+- Record where a correction originated in `source_context` and what it applies to in `context`. Authority flows down from the tracker. A confirmed tracker domain migration authorizes corresponding automatic metadata corrections within that torrent and logical tracker (`relationship_id`). Preserve subdomain labels and all other URL components. An individual hostname edit alone does not establish a parent-domain migration.
+- Metadata links can suggest corrections in any direction. They cannot authorize an announce change or a sibling field correction. Require explicit approval for broader contexts, other torrents, tracker-wide or global scope. Apply global safety blocks first and recheck the actual destination, including derived subdomains. Never automatically redirect credentials.
+- Resolve narrower scopes first (torrent, tracker, global), then specific contexts before general metadata, then exact hosts before the most specific matching parent. Respect narrower rejections. Defer ambiguity. Selecting an existing corrected copy never authorizes writing changes.
+
 ## Quarantine
 
 - Quarantine a trackerless occurrence from participation as soon as inspection establishes that it has no usable tracker, regardless of cause. Preserve its metainfo, payload references and locks. Continue offline recovery and reconciliation. Incomplete inspection is unknown and cannot authorize participation. A matching ih alone never authorizes borrowing credentials.

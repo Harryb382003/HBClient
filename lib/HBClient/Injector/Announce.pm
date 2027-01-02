@@ -135,6 +135,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
   my ( %observations, %traps, %known, %defaults, %pending );
   my $result = {observations => \%observations};
   unless ( keys %$decoded ) { return $result; }
+  my $domains     = HBClient::Torrent::Domains->new( $db );
   my $credentials = HBClient::Credentials->new( $db );
   $result->{credentials} = $credentials;
   for my $row (
@@ -240,7 +241,7 @@ sub inspect ( $class, $db, $errors, $decoded, $groups ) {
       my ( $host, $port ) = ( lc $1, $2 );
       $port //= $ports{$scheme};
       $host =~ s/\.\z//;
-      if ( HBClient::Torrent::Domains->lost( $host ) ) {
+      if ( $domains->blocked( $host ) ) {
         $entry->{status} = 'QUARANTINED';
         $reason = 'blocked';
         $trap->( 'quarantined_endpoint', $host, $entry );

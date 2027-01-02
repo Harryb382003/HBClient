@@ -52,6 +52,19 @@ my $preview = $injector->compare( $mixed );
 my ( $key ) = keys %{$preview->{changes}};
 is( scalar @{$preview->{changes}{$key}{occurrences}},
     3, 'retain the writable representative alongside both protected copies' );
+$mixed->{files}{"$dir/a.torrent"}{permission} = 'include';
+my $ordinary = $injector->compare( $mixed );
+is scalar @{$ordinary->{changes}{$key}{occurrences}}, 3,
+    'ordinary scan retains both writable duplicates';
+my $consolidate =
+    $injector->compare( $mixed, cleanup => {consolidate_metadata => 1} );
+is scalar @{$consolidate->{changes}{$key}{occurrences}}, 3,
+    'metadata cleanup does not opt into deduplication';
+my $cleanup = $injector->compare( $mixed, cleanup => {deduplicate => 1} );
+is scalar @{$cleanup->{changes}{$key}{occurrences}}, 2,
+    'explicit cleanup can pre-cull writable copies';
+eval { $injector->compare( $mixed, cleanup => {deduplicate => 'false'} ) };
+ok $@, 'invalid choice cannot enable culling';
 my $first = $injector->compare( $scan->() );
 is( $first->{counts}{hashed},      3, 'hash each new location' );
 is( $first->{counts}{decoded},     2, 'decode once per digest' );

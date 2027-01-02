@@ -4,8 +4,22 @@ use common::sense;
 
 use feature qw(signatures);
 
-# Shared with future navigation and redirect checks. Input is a parsed host.
-sub lost ( $class, $hostname ) {
-  return $hostname =~ /(?:\A|\.)empornium\.is\.?\z/i ? 1 : 0;
+# Snapshot once per inspection. A blocked parent applies at DNS label
+# boundaries even when a child has a separate active record.
+sub new ( $class, $db ) {
+  my $rows = $db->select( table => 'domains', fields => [qw(hostname status)] );
+  my %blocked = map { lc( $_->{hostname} ) => 1 }
+      grep { $_->{status} eq 'LOST' || $_->{status} eq 'QUARANTINED' } @$rows;
+  return bless {blocked => \%blocked}, $class;
+}
+
+sub blocked ( $self, $hostname ) {
+  my $host = lc $hostname;
+  $host =~ s/\.$//;
+  while ( length $host ) {
+    if     ( $self->{blocked}{$host} ) { return 1; }
+    unless ( $host =~ s/^[^.]+\.// )   { last; }
+  }
+  return 0;
 }
 1;
