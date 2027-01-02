@@ -111,6 +111,8 @@ Build a practical standalone BitTorrent client with strong recovery capabilities
 ## Image host naming
 
 - Use `imghost` for an image host's hostname and `imghost_id` for the foreign key referencing `domains.domain_id`. In Perl use `$imghost` and `$imghost_id`. Name the tracker association table `tracker_imghosts`. Keep the hostname in `domains.hostname` and use `domain_id` for general domain references.
+- Several imghosts may serve complementary roles for the same tracker. PREFERRED supplies a default for new hosting decisions only. Require a confirmed replacement rule before substituting a hostname. Preserve the relationship between thumbnails and full-size links, their URL components and surrounding markup.
+- Check imghost availability with a known credential-free image URL and verify the response is an image. A 403 at the root alone does not establish failure. Never probe quarantined hosts or infer a replacement from availability alone.
 
 ## Domain correction authority
 

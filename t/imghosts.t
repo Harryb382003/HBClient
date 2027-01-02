@@ -15,7 +15,7 @@ local $ENV{HOME} = tempdir( CLEANUP => 1 );
 my $root = tempdir( CLEANUP => 1 );
 my $old  = tempdir( CLEANUP => 1 );
 for my $path ( glob 'share/migrations/*.sql' ) {
-  unless ( $path =~ /0019_/ ) { copy( $path, $old ) or die $!; }
+  unless ( $path =~ /(?:0019|0020)_/ ) { copy( $path, $old ) or die $!; }
 }
 my $legacy = HBClient::DB::Core->new( root => $root, migrations => $old );
 $legacy->db_create;
@@ -41,7 +41,7 @@ $legacy->insert(
 );
 $legacy->close;
 my $db = HBClient::DB::Core->new( root => $root );
-is $db->initialize->{schema_version}, 19, 'populated v18 migration';
+is $db->initialize->{schema_version}, 20, 'populated v18 migration';
 my $hosts = HBClient::Imghosts->new( $db );
 my $seed  = sub { HBClient::Injector::Domains->retain( $db, {} ); };
 $seed->();
@@ -53,14 +53,32 @@ is $h->selectrow_array(
 my $list = $hosts->choices( $emp );
 is_deeply [ map { [ @$_{qw(imghost role status)} ] } @$list ],
     [
-      [ 'hamster.is',           'HISTORICAL', 'LOST' ],
-      [ 'hamsterimg.net',       'PREFERRED',  'ACTIVE' ],
-      [ 'jerking.empornium.ph', 'HISTORICAL', 'QUARANTINED' ]
+      [ 'fapping.empornium.sx',    'ALTERNATIVE', 'ACTIVE' ],
+      [ 'hamster.is',              'HISTORICAL',  'LOST' ],
+      [ 'hamsterimg.net',          'PREFERRED',   'ACTIVE' ],
+      [ 'jerking.empornium.ph',    'HISTORICAL',  'QUARANTINED' ],
+      [ 'schlicking.empornium.sx', 'PENDING',     'QUARANTINED' ]
     ],
     'seed once, independent role and disposition';
-my ( $lost, $target, $quarantined ) = map { $_->{imghost_id} } @$list;
+my ( $lost, $target, $quarantined ) = map { $_->{imghost_id} } @$list[ 1 .. 3 ];
 my $resolver = HBClient::Torrent::Domains->new( $db );
 
+ok $list->[-1]{blocked}, 'pending host quarantined';
+is $h->selectrow_array(
+   "SELECT count(confirmed_on) FROM tracker_imghosts WHERE role='PENDING'" ), 0,
+    'pending host unconfirmed';
+for my $context ( qw(COVER_URL DESCRIPTION) ) {
+  is $resolver->resolve(
+                         'fapping.empornium.sx',
+                         tracker_id => $emp,
+                         context    => $context
+  )->{disposition}, 'UNCHANGED', 'active alternative stays intact';
+  is $resolver->resolve(
+                         'schlicking.empornium.sx',
+                         tracker_id => $emp,
+                         context    => $context
+  )->{disposition}, 'BLOCKED', 'no speculative replacement';
+}
 for my $source ( qw(hamster.is jerking.empornium.ph) ) {
   for my $context ( qw(COVER_URL DESCRIPTION) ) {
     is $resolver->resolve(
@@ -166,7 +184,7 @@ $h->do(
 "UPDATE domain_replacements SET status='DISABLED' WHERE source_context='METADATA'"
 );
 $seed->();
-is $hosts->choices( $emp )->[0]{role}, 'REJECTED', 'persistent rejection';
+is $hosts->choices( $emp )->[1]{role}, 'REJECTED', 'persistent rejection';
 is $h->selectrow_array(
 "SELECT count(*) FROM domain_replacements WHERE source_context='METADATA' AND status='DISABLED'"
 ), 2, 'disabled decisions retained';
@@ -175,7 +193,7 @@ $db->update(
              where => {domain_id => $target},
              set   => {status    => 'QUARANTINED', status_changed_on => time} );
 $seed->();
-my $preferred = $hosts->choices( $emp )->[1];
+my $preferred = $hosts->choices( $emp )->[2];
 is $preferred->{role}, 'PREFERRED', 'preference retained';
 ok $preferred->{blocked}, 'quarantine overrides use';
 $hosts->prefer( $emp, 'img.example.org' );

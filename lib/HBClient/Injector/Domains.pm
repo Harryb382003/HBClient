@@ -118,15 +118,20 @@ sub _seed_metadata_rules ( $class, $db ) {
                              fields => ['name'],
                              where  => {tracker_id => $owner} );
   unless ( $tracker->[0]{name} eq 'Empornium' ) { return; }
-  my $website   = 'empornium.sx';
-  my $preferred = 'hamsterimg.net';
-  my @legacy    = qw(hamster.is jerking.empornium.ph);
-  my @sites     = qw(empornium.is empornium.me);
+  my $website     = 'empornium.sx';
+  my $preferred   = 'hamsterimg.net';
+  my $alternative = 'fapping.empornium.sx';
+  my $unverified  = 'schlicking.empornium.sx';
+  my @legacy      = qw(hamster.is jerking.empornium.ph);
+  my @sites       = qw(empornium.is empornium.me);
   my $rows = $db->select(
-                table  => 'domains',
-                fields => [qw(domain_id hostname)],
-                where => {hostname => [ $website, @sites, $preferred, @legacy ]}
-  );
+            table  => 'domains',
+            fields => [qw(domain_id hostname)],
+            where  => {
+              hostname => [
+                $website, @sites, $preferred, $alternative, $unverified, @legacy
+              ]
+            } );
   my %ids = map { lc( $_->{hostname} ) => $_->{domain_id} } @$rows;
   my $rules = $db->select(
                            table  => 'domain_replacements',
@@ -143,11 +148,15 @@ sub _seed_metadata_rules ( $class, $db ) {
   my %missing;
 
   # Preserve explicit decisions even if a preferred host later becomes unsafe.
-  for my $host ( $preferred, @legacy ) {
+  for my $host ( $preferred, $alternative, $unverified, @legacy ) {
     if ( exists $roles{$ids{$host}} ) { next; }
     my $role = 'HISTORICAL';
     if ( $host eq $preferred ) {
       $role = $chosen ? 'ALTERNATIVE' : 'PREFERRED';
+    } elsif ( $host eq $alternative ) {
+      $role = 'ALTERNATIVE';
+    } elsif ( $host eq $unverified ) {
+      $role = 'PENDING';
     }
     $missing{$host} = $role;
     $roles{$ids{$host}} = $role;
@@ -176,15 +185,16 @@ sub _seed_metadata_rules ( $class, $db ) {
       my $now = time;
       for my $host ( sort keys %missing ) {
         $db->insert(
-                     table   => 'tracker_imghosts',
-                     records => [
-                                  {
-                                   tracker_id    => $owner,
-                                   imghost_id    => $ids{$host},
-                                   role          => $missing{$host},
-                                   discovered_on => $now,
-                                   confirmed_on  => $now}
-                     ] );
+                  table   => 'tracker_imghosts',
+                  records => [
+                    {
+                     tracker_id    => $owner,
+                     imghost_id    => $ids{$host},
+                     role          => $missing{$host},
+                     discovered_on => $now,
+                     confirmed_on => $missing{$host} eq 'PENDING' ? undef : $now
+                    }
+                  ] );
       }
       for my $rule ( @pending ) {
         my ( $source, $target, $origin, $subdomains ) = @$rule;
