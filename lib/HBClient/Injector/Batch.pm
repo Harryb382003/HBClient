@@ -82,6 +82,7 @@ sub required_operations ( $self, $changes ) {
               || $table eq 'occurrences'
               || $table eq 'announces'
               || $table eq 'domains'
+              || $table eq 'tags'
               || $table eq 'tracker_endpoints'
               || $table eq 'tracker_relationships' )
             && ref $rows eq 'ARRAY' )

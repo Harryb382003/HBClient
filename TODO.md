@@ -108,7 +108,10 @@
 
 ### Embedded taglists
 
-- [ ] Low priority. For each `ih`, collect the union of all observed `metadata.taglist` entries. Ignore ordering during comparison and remove only exact duplicates. Preserve spelling, punctuation and case. Write the combined tags in alphabetical order to the keeper, independently of user-assigned client tags. Test reordered lists, subsets and lists with unique contributions on both sides.
+- [ ] Remove a tag from a torrent silently. Only when that removal reduces active usage from one distinct ih to zero, ask whether to keep the unused tag in the library (default), suppress it globally or delete it from the library. Dismissing the prompt keeps the tag and the individual removal. Never prompt for an already unused tag. Recheck usage before a global action. Explain that suppression is reversible and confirm deletion separately because it forgets aliases and suppression decisions and permits reacquisition. Keep the library entry in unattended mode.
+
+- [ ] Add an optional new-tag review through the shared runtime decision API. Ask once per unseen spelling across the scan, with options to accept, suppress, redirect to an existing tag or decide later. Keep deferred choices pending across restarts, including headless runs. Never prompt inside acquisition or a database transaction.
+- [ ] Plan C3b per ih and logical tracker using original embedded evidence. Preserve base ordering and append exact new tags deterministically. Respect suppressions, redirects and exportability. Keep personal tags private by default. Only explicit cleanup with consolidation enabled may rewrite a keeper.
 
 ### Trackerless occurrences
 

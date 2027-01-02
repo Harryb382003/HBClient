@@ -9,13 +9,14 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use HBClient::Injector::Announce;
 use HBClient::Injector::Batch;
 use HBClient::Injector::Domains;
+use HBClient::Injector::Tags;
 use HBClient::Source::Local;
 use HBClient::Torrent::Bencode;
 
 my @stat_fields = qw(inode size mtime ctime);
 my @fields = (
-     qw(hbid ih md5 volume_uuid path announce_inspected_on domain_inspected_on),
-     @stat_fields );
+  qw(hbid ih md5 volume_uuid path announce_inspected_on domain_inspected_on tag_inspected_on),
+  @stat_fields );
 
 sub new ( $class, %options ) {
   my ( $db, $errors ) = @options{qw(db errors)};
@@ -65,7 +66,8 @@ sub compare ( $self, $scan, %options ) {
       $ambiguous{$md5} = 1;
     }
     if (    defined $old->{announce_inspected_on}
-         && defined $old->{domain_inspected_on} )
+         && defined $old->{domain_inspected_on}
+         && defined $old->{tag_inspected_on} )
     {
       $inspected{$md5} //= $old->{hbid};
     }
@@ -190,6 +192,7 @@ sub compare ( $self, $scan, %options ) {
     if (    $unchanged
          && defined $old->{announce_inspected_on}
          && defined $old->{domain_inspected_on}
+         && defined $old->{tag_inspected_on}
          && !$options{inspect_known} )
     {
       next;
@@ -202,6 +205,7 @@ sub compare ( $self, $scan, %options ) {
                last_seen             => $now,
                announce_inspected_on => $now,
                domain_inspected_on   => $now,
+               tag_inspected_on      => $now,
                map { $_ => $file->{$_} } @stat_fields};
     if   ( $old ) { $row->{hbid}          = $old->{hbid}; }
     else          { $row->{discovered_on} = $now; $row->{source} = 'local'; }
@@ -339,7 +343,8 @@ sub retain ( $self, $result ) {
       }
       if ( $observation ) {
         my $hosts = $observation->{hosts};
-        for my $host ( sort { $domain_ids->{$a} <=> $domain_ids->{$b} }
+        for my $host (
+                       sort { $domain_ids->{$a} <=> $domain_ids->{$b} }
                        keys %$hosts )
         {
           for my $context ( sort keys %{$hosts->{$host}} ) {
@@ -397,6 +402,7 @@ sub retain ( $self, $result ) {
         } sort { $a <=> $b } keys %needed ];
     }
   }
+  HBClient::Injector::Tags->prepare( $db, $self->{errors}, $result );
   my %cost = map { $_ => $self->{batch}->required_operations( $changes->{$_} ) }
       keys %$changes;
   my $plan = $self->{batch}->plan( \%cost );
@@ -518,7 +524,13 @@ sub retain ( $self, $result ) {
       $db->insert( table   => 'torrent_tracker_endpoints',
                    records => \@new_links );
     }
+    my $tag_keys = [];
+    if ( $data->{tags} ) {
+      $tag_keys =
+          $db->insert( table => 'torrent_tags', records => $data->{tags} );
+    }
     return {
+            tags          => $tag_keys,
             ih            => $ih,
             hbids         => \@ids,
             relationships => $relationships,
@@ -576,6 +588,19 @@ sub retain ( $self, $result ) {
     }
     my %actual = map { $_->{ih} => {torrent => $_} } @$torrents;
 
+    my @tagged = grep { @{$identities->{$_}{tags}} } keys %$identities;
+    if ( @tagged ) {
+      my $rows = $db->select(
+                            table  => 'torrent_tags',
+                            fields => [qw(ih tag_id source status assigned_on)],
+                            where  => {ih => \@tagged} );
+      my %saved;
+      for my $row ( @$rows ) { $saved{$row->{ih}}{$row->{tag_id}} = $row; }
+      for my $ih  ( @tagged ) {
+        $actual{$ih}{tags} =
+            [ map { $saved{$ih}{$_->{tag_id}} } @{$identities->{$ih}{tags}} ];
+      }
+    }
     for my $ih ( keys %$identities ) {
       my $ids = $identities->{$ih}{relationships};
       if ( @$ids ) {

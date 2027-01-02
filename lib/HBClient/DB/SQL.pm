@@ -8,6 +8,29 @@ use feature qw(signatures);
 # Only application tables explicitly described here are accessible. Names in
 # prepared statements come from this registry, never from free-form SQL.
 my %tables = (
+  active_torrent_tags => {
+        key         => [qw(ih tag_id)],
+        numeric_key => {tag_id => 1},
+        immutable   => [],
+        fields => [qw(ih tag_id tag exportable source assigned_on modified_on)],
+  },
+  tags => {
+    key         => ['tag_id'],
+    generated   => 'tag_id',
+    numeric_key => {tag_id => 1},
+    immutable   => [qw(source discovered_on)],
+    fields      => [
+      qw(tag_id tag source status exportable discovered_on modified_on replacement_tag_id)
+    ],
+    update => 1,
+  },
+  torrent_tags => {
+                key         => [qw(ih tag_id)],
+                numeric_key => {tag_id => 1},
+                immutable   => [qw(assigned_on)],
+                fields => [qw(ih tag_id source status assigned_on modified_on)],
+                update => 1,
+  },
   domains => {
      key         => ['domain_id'],
      generated   => 'domain_id',
@@ -112,7 +135,7 @@ my %tables = (
     immutable   => ['ih'],
     numeric_key => {hbid => 1},
     fields      => [
-      qw(hbid ih md5 volume_uuid path size mtime inode ctime announce_inspected_on domain_inspected_on source discovered_on last_seen)
+      qw(hbid ih md5 volume_uuid path size mtime inode ctime announce_inspected_on domain_inspected_on tag_inspected_on source discovered_on last_seen)
     ],
     update => 1,
   },
@@ -130,6 +153,17 @@ for my $definition ( values %tables ) {
   $definition->{fixed} =
       {map { $_ => 1 }
        ( @{$definition->{immutable} // []}, @{$definition->{key}} )};
+}
+
+# Explicit library deletion forgets aliases and individual decisions too.
+sub delete_tag ( $self, $id ) {
+  return $self->_sql_write(
+    sub {
+      my $removed =
+          $self->{dbh}->do( 'DELETE FROM tags WHERE tag_id=?', undef, $id );
+      unless ( $removed == 1 ) { die "Tag missing\n"; }
+      return 1;
+    } );
 }
 
 sub insert ( $self, %args ) {
@@ -172,6 +206,35 @@ sub insert ( $self, %args ) {
         push @identities, $identity;
       }
       return \@identities;
+    } );
+}
+
+# Explicit merge. A suppression on either side wins a collision.
+sub merge_tags ( $self, $from, $to ) {
+  return $self->_sql_write(
+    sub {
+      my $dbh = $self->{dbh};
+      my ( $count ) =
+          $dbh->selectrow_array(
+          "SELECT count(*) FROM tags WHERE tag_id IN (?,?) AND status='ACTIVE'",
+          undef, $from, $to );
+      unless ( $count == 2 ) { die "Expected two distinct active tags\n"; }
+      my $now = time;
+      $dbh->do(
+q{INSERT INTO torrent_tags(ih,tag_id,source,status,assigned_on,modified_on)
+ SELECT ih,?,source,status,assigned_on,? FROM torrent_tags WHERE tag_id=?
+ ON CONFLICT(ih,tag_id) DO UPDATE SET
+ status=CASE WHEN excluded.status='SUPPRESSED' THEN 'SUPPRESSED' ELSE torrent_tags.status END,
+ source=CASE WHEN excluded.source='USER' THEN 'USER' ELSE torrent_tags.source END,
+ modified_on=excluded.modified_on}, undef, $to, $now, $from );
+      $dbh->do( 'DELETE FROM torrent_tags WHERE tag_id=?', undef, $from );
+      $dbh->do(
+'UPDATE tags SET replacement_tag_id=?,modified_on=? WHERE replacement_tag_id=?',
+        undef, $to, $now, $from );
+      $dbh->do(
+"UPDATE tags SET status='REDIRECTED',replacement_tag_id=?,modified_on=?,exportable=0 WHERE tag_id=?",
+        undef, $to, $now, $from );
+      return 1;
     } );
 }
 
